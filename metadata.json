@@ -1,0 +1,6 @@
+{
+  "name": "AuraLyrics",
+  "description": "AuraLyrics live synced lyrics display for Spotify and music players with multi-color dynamic ambient framing, dark eye-comfort album palettes, floating HUD, and OLED Always-On Display.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
