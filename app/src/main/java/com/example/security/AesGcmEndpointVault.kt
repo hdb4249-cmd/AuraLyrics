@@ -1,9 +1,9 @@
 package com.example.security
 
-import java.util.Base64
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -55,7 +55,7 @@ object AesGcmEndpointVault {
     }
 
     // In-memory sealed store keyed by logical provider identifier
-    private val sealedPayloads = HashMap<EndpointId, String>()
+    private val sealedPayloads = ConcurrentHashMap<EndpointId, String>()
 
     enum class EndpointId {
         SIMPMUSIC_SEARCH,
@@ -76,7 +76,6 @@ object AesGcmEndpointVault {
         LRCLIB_SEARCH,
         AMLL_RAW,
         OVH_GET,
-        GEMINI_BASE,
         LRCLIB_UA,
         DEMO_COVER_1,
         DEMO_COVER_2,
@@ -227,14 +226,6 @@ object AesGcmEndpointVault {
             )
         )
         registerXorMasked(
-            EndpointId.GEMINI_BASE,
-            intArrayOf(
-                50, 46, 46, 42, 41, 96, 117, 117, 61, 63, 52, 63, 40, 59, 46, 51, 44, 63, 54, 59,
-                52, 61, 47, 59, 61, 63, 116, 61, 53, 53, 61, 54, 63, 59, 42, 51, 41, 116, 57, 53,
-                55, 117, 44, 107, 56, 63, 46, 59, 117, 55, 53, 62, 63, 54, 41, 117
-            )
-        )
-        registerXorMasked(
             EndpointId.LRCLIB_UA,
             intArrayOf(
                 22, 35, 40, 51, 57, 41, 9, 35, 52, 57, 21, 42, 63, 52, 25, 54, 51, 63, 52, 46,
@@ -299,6 +290,66 @@ object AesGcmEndpointVault {
         sealedPayloads[id] = encrypt(plaintext)
     }
 
+    private const val B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    private val B64_DECODE_TABLE = IntArray(128) { -1 }.apply {
+        for (i in B64_ALPHABET.indices) {
+            this[B64_ALPHABET[i].code] = i
+        }
+    }
+
+    /**
+     * Pure-Kotlin RFC-4648 Base64 encoder that works identically on Android API 24+ and JVM tests
+     * without requiring java.util.Base64 (API 26+).
+     */
+    internal fun encodeBase64(data: ByteArray): String {
+        if (data.isEmpty()) return ""
+        val out = StringBuilder(((data.size + 2) / 3) * 4)
+        var i = 0
+        while (i < data.size) {
+            val b0 = data[i].toInt() and 0xFF
+            val hasB1 = i + 1 < data.size
+            val hasB2 = i + 2 < data.size
+            val b1 = if (hasB1) data[i + 1].toInt() and 0xFF else 0
+            val b2 = if (hasB2) data[i + 2].toInt() and 0xFF else 0
+
+            out.append(B64_ALPHABET[b0 ushr 2])
+            out.append(B64_ALPHABET[((b0 and 0x03) shl 4) or (b1 ushr 4)])
+            out.append(if (hasB1) B64_ALPHABET[((b1 and 0x0F) shl 2) or (b2 ushr 6)] else '=')
+            out.append(if (hasB2) B64_ALPHABET[b2 and 0x3F] else '=')
+            i += 3
+        }
+        return out.toString()
+    }
+
+    /**
+     * Pure-Kotlin RFC-4648 Base64 decoder compatible with Android API 24+ and JVM tests.
+     */
+    internal fun decodeBase64(input: String): ByteArray {
+        val clean = input.trim()
+        if (clean.isEmpty()) return ByteArray(0)
+        val out = ArrayList<Byte>((clean.length * 3) / 4)
+        var buffer = 0
+        var bitsCollected = 0
+        for (ch in clean) {
+            if (ch == '=' || ch == '\n' || ch == '\r' || ch == ' ') continue
+            val code = ch.code
+            if (code !in 0..127) throw IllegalArgumentException("Invalid Base64 character")
+            val value = B64_DECODE_TABLE[code]
+            if (value < 0) throw IllegalArgumentException("Invalid Base64 character")
+            buffer = (buffer shl 6) or value
+            bitsCollected += 6
+            if (bitsCollected >= 8) {
+                bitsCollected -= 8
+                out.add(((buffer ushr bitsCollected) and 0xFF).toByte())
+            }
+        }
+        val result = ByteArray(out.size)
+        for (idx in out.indices) {
+            result[idx] = out[idx]
+        }
+        return result
+    }
+
     /**
      * Encrypts [plaintext] using AES-256-GCM with a freshly generated 12-byte random IV.
      */
@@ -314,7 +365,7 @@ object AesGcmEndpointVault {
         val buffer = ByteBuffer.allocate(iv.size + cipherBytes.size)
         buffer.put(iv)
         buffer.put(cipherBytes)
-        return Base64.getEncoder().encodeToString(buffer.array())
+        return encodeBase64(buffer.array())
     }
 
     /**
@@ -327,7 +378,7 @@ object AesGcmEndpointVault {
 
     fun decrypt(base64Payload: String): String {
         return try {
-            val raw = Base64.getDecoder().decode(base64Payload)
+            val raw = decodeBase64(base64Payload)
             if (raw.size <= GCM_IV_LENGTH) return ""
             val iv = raw.copyOfRange(0, GCM_IV_LENGTH)
             val cipherBytes = raw.copyOfRange(GCM_IV_LENGTH, raw.size)

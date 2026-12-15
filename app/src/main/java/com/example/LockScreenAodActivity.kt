@@ -18,16 +18,26 @@ import com.example.ui.screens.FullscreenAodScreen
 import com.example.service.MediaStateHolder as AppMediaStateHolder
 import com.example.data.Repository
 import com.example.data.LyricsDatabase
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
 class LockScreenAodActivity : ComponentActivity() {
+
+    private var isManualPreviewState by mutableStateOf(true)
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        isManualPreviewState = intent.getBooleanExtra("EXTRA_MANUAL_PREVIEW", true)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        isManualPreviewState = intent?.getBooleanExtra("EXTRA_MANUAL_PREVIEW", true) ?: true
 
         // Show when locked, turn screen on, and display above lockscreen/wallpaper
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -58,11 +68,12 @@ class LockScreenAodActivity : ComponentActivity() {
 
         val dao = LyricsDatabase.getDatabase(applicationContext).lyricsDao()
         val repository = Repository(dao)
-        val defaultSettings = com.example.data.UserSettingsEntity()
+        val defaultSettings = com.example.service.SessionStateStorage.loadAodQuickSettings(applicationContext)
         com.example.service.SystemAodSyncManager.init(applicationContext)
 
         setContent {
             val settings by repository.userSettingsFlow.collectAsState(initial = defaultSettings)
+            val isProActive by AppMediaStateHolder.isPremiumActive.collectAsState()
             val isBatterySaverOn by com.example.service.SystemAodSyncManager.batterySaverActiveFlow.collectAsState()
             val lyrics by AppMediaStateHolder.lyrics.collectAsState()
             val progress by AppMediaStateHolder.playbackProgress.collectAsState()
@@ -72,14 +83,45 @@ class LockScreenAodActivity : ComponentActivity() {
             val customFontFamily = remember(settings.selectedFont) {
                 com.example.ui.theme.LyricsFontSpecs.getFontFamily(settings.selectedFont)
             }
+            val effectiveThemeName = if (isProActive || com.example.firebase.PremiumCatalog.isThemeFree(settings.selectedTheme)) {
+                settings.selectedTheme
+            } else {
+                "Obsidian Cyber"
+            }
+            val effectiveAodStyle = if (isProActive || com.example.firebase.PremiumCatalog.isAodClockFree(settings.aodStyle)) {
+                settings.aodStyle
+            } else {
+                "Pixel Minimal"
+            }
+            val effectiveAodEffect = if (isProActive || com.example.firebase.PremiumCatalog.isAodEffectFree(settings.aodBackgroundEffect)) {
+                settings.aodBackgroundEffect
+            } else {
+                "Sync with In-App"
+            }
+            val effectiveScreenSaver = if (isProActive || com.example.firebase.PremiumCatalog.isVisualizerFree(settings.screenSaver)) {
+                settings.screenSaver
+            } else {
+                "Neon Audio Waveform"
+            }
             val currentTheme = com.example.ui.theme.AlbumArtThemeManager.rememberAnimatedDynamicTheme(
-                selectedThemeName = settings.selectedTheme,
+                selectedThemeName = effectiveThemeName,
                 isDynamicTheme = settings.isDynamicTheme
             )
 
-            // Dynamic AOD Screen Brightness & Power Sync
-            androidx.compose.runtime.LaunchedEffect(settings.aodBrightnessMode, settings.aodManualBrightness, isBatterySaverOn, settings.aodRespectBatterySaver, settings.aodRespectSystemAod) {
-                val isManualLaunch = intent.getBooleanExtra("EXTRA_MANUAL_PREVIEW", true)
+            val ambientLux by com.example.service.SystemAodSyncManager.currentAmbientLuxFlow.collectAsState()
+            val ambientLuxTier = com.example.service.SystemAodSyncManager.ambientLuxTier(ambientLux)
+            val isManualLaunch = isManualPreviewState
+
+            // Dynamic AOD Screen Brightness & Power Sync (reacts live to ambient light & power changes)
+            androidx.compose.runtime.LaunchedEffect(
+                settings.aodBrightnessMode,
+                settings.aodManualBrightness,
+                isBatterySaverOn,
+                settings.aodRespectBatterySaver,
+                settings.aodRespectSystemAod,
+                ambientLuxTier,
+                isManualLaunch
+            ) {
                 val launchDecision = com.example.service.SystemAodSyncManager.shouldAodLaunch(this@LockScreenAodActivity, settings, isManualLaunch = isManualLaunch)
                 if (!launchDecision.canLaunch) {
                     // Only dismiss if not a manual launch and policy explicitly suppresses
@@ -95,14 +137,14 @@ class LockScreenAodActivity : ComponentActivity() {
                 } catch (_: Exception) {}
             }
 
-            val resolvedBrightness = remember(settings.aodBrightnessMode, settings.aodManualBrightness) {
+            val resolvedBrightness = remember(settings.aodBrightnessMode, settings.aodManualBrightness, ambientLuxTier) {
                 com.example.service.SystemAodSyncManager.resolveAodBrightness(this@LockScreenAodActivity, settings)
             }
 
             Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
                 FullscreenAodScreen(
                     theme = currentTheme,
-                    aodStyle = settings.aodStyle,
+                    aodStyle = effectiveAodStyle,
                     title = currentTitle,
                     artist = currentArtist,
                     progress = progress,
@@ -115,12 +157,16 @@ class LockScreenAodActivity : ComponentActivity() {
                     displayStyle = settings.lyricsDisplayStyle.ifEmpty { settings.displayStyle },
                     alignment = settings.aodLyricsAlignment,
                     lineMode = settings.aodLyricsLineMode,
-                    backgroundEffect = settings.aodBackgroundEffect,
+                    backgroundEffect = effectiveAodEffect,
+                    aodEffectsEnabled = settings.aodEffectsEnabled,
+                    oledPowerSaverEnabled = settings.aodOledPowerSaver,
+                    screenSaver = effectiveScreenSaver,
                     brightnessFloat = resolvedBrightness,
                     brightnessMode = settings.aodBrightnessMode,
                     isAllCaps = settings.isAllCapsLyrics,
                     showTranslationInAod = settings.showTranslationInAod,
-                    showMeaningInAod = settings.showMeaningInAod
+                    showMeaningInAod = settings.showMeaningInAod,
+                    isDynamicTheme = settings.isDynamicTheme
                 )
             }
         }

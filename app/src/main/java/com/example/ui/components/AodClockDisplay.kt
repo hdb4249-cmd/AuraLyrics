@@ -80,6 +80,7 @@ fun AodClockDisplay(
     auraColors: List<Color> = emptyList(),
     isCompactPreview: Boolean = false,
     isLandscape: Boolean = false,
+    isPowerSaverActive: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val accentPrimary = auraColors.getOrNull(0) ?: theme.primaryColor
@@ -93,16 +94,21 @@ fun AodClockDisplay(
     val hh = timeParts.getOrNull(0)?.padStart(2, '0') ?: "12"
     val mm = timeParts.getOrNull(1)?.padStart(2, '0') ?: "00"
 
-    val pulseTransition = rememberInfiniteTransition(label = "aod_clock_pulse")
-    val ambientBreath by pulseTransition.animateFloat(
-        initialValue = 0.72f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (isPlaying) 1400 else 2800, easing = EaseInOutSine),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "aod_ambient_breath"
-    )
+    val ambientBreath = if (isPowerSaverActive) {
+        0.55f
+    } else {
+        val pulseTransition = rememberInfiniteTransition(label = "aod_clock_pulse")
+        val animatedBreath by pulseTransition.animateFloat(
+            initialValue = 0.72f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = if (isPlaying) 1400 else 2800, easing = EaseInOutSine),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "aod_ambient_breath"
+        )
+        animatedBreath
+    }
 
     Column(
         modifier = modifier,

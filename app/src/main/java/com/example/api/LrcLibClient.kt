@@ -85,6 +85,95 @@ object LrcLibClient {
         .readTimeout(4, TimeUnit.SECONDS)
         .build()
 
+    /**
+     * Resolves synchronized lyrics along with aligned metadata (canonical title, artist, album,
+     * cover artwork, and duration) across iTunes, Deezer, and MusicBrainz.
+     */
+    suspend fun fetchLyricsWithMetadata(
+        artist: String,
+        title: String,
+        durationSecs: Long? = null
+    ): LyricsSearchResult? = withContext(Dispatchers.IO) {
+        val cleanArtist = sanitizeMetadataToken(artist)
+        val cleanTitle = sanitizeSearchQueryKeepVersion(title).ifBlank { sanitizeMetadataToken(title) }
+        if (cleanTitle.isBlank() && cleanArtist.isBlank()) return@withContext null
+
+        val alignedMeta = try {
+            MusicMetadataAligner.resolveAlignedMetadata(
+                artistHint = cleanArtist,
+                titleHint = cleanTitle,
+                durationHintSecs = durationSecs
+            )
+        } catch (_: Throwable) {
+            null
+        }
+
+        val queryTitle = alignedMeta?.title?.ifBlank { cleanTitle } ?: cleanTitle
+        val queryArtist = alignedMeta?.artist?.ifBlank { cleanArtist } ?: cleanArtist
+        val queryDuration = alignedMeta?.durationSecs?.takeIf { it > 0L } ?: durationSecs
+
+        val lines = fetchLyrics(queryArtist, queryTitle, queryDuration).ifEmpty {
+            if (!queryTitle.equals(cleanTitle, ignoreCase = true) || !queryArtist.equals(cleanArtist, ignoreCase = true)) {
+                fetchLyrics(cleanArtist, cleanTitle, durationSecs)
+            } else {
+                emptyList()
+            }
+        }
+        if (lines.isEmpty()) return@withContext null
+
+        val resolvedTitle = alignedMeta?.title?.ifBlank { cleanTitle } ?: cleanTitle
+        val resolvedArtist = alignedMeta?.artist?.ifBlank { cleanArtist } ?: cleanArtist
+        val resolvedAlbum = alignedMeta?.album.orEmpty()
+        val maxLyricSecs = lines.lastOrNull()?.let { ((it.timeMs + it.durationMs.coerceAtLeast(4000L)) / 1000L) + 4L } ?: 0L
+        val resolvedDurationSecs = maxOf(durationSecs ?: 0L, alignedMeta?.durationSecs ?: 0L, maxLyricSecs)
+
+        LyricsSearchResult(
+            title = resolvedTitle,
+            artist = resolvedArtist,
+            album = resolvedAlbum,
+            albumArtUrl = alignedMeta?.albumArtUrl.orEmpty(),
+            durationSecs = resolvedDurationSecs,
+            lyrics = lines,
+            source = alignedMeta?.sourceSummary?.let { "Synced Lyrics ($it)" } ?: "Synced Lyrics Network"
+        )
+    }
+
+    private data class ItunesTrackMeta(
+        val first: String,
+        val second: String,
+        val third: String,
+        val fourth: Long,
+        val fifth: String
+    )
+
+    private fun queryItunesTrackMeta(query: String): ItunesTrackMeta? {
+        if (query.isBlank()) return null
+        return try {
+            val encoded = urlEncode(query)
+            val url = "${AesGcmEndpointVault.unseal(EndpointId.ITUNES_SEARCH)}$encoded&media=music&entity=song&limit=1"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "LyricsSyncOpenClient/2.0")
+                .build()
+            fastFallbackClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string().orEmpty()
+                val results = JSONObject(body).optJSONArray("results") ?: return null
+                if (results.length() == 0) return null
+                val obj = results.getJSONObject(0)
+                val tName = obj.optString("trackName", "").trim()
+                val aName = obj.optString("artistName", "").trim()
+                val cName = obj.optString("collectionName", "").trim()
+                val durSecs = obj.optLong("trackTimeMillis", 0L) / 1000L
+                val art100 = obj.optString("artworkUrl100", "")
+                val art600 = if (art100.isNotBlank()) art100.replace("100x100bb", "600x600bb") else ""
+                if (tName.isNotBlank()) ItunesTrackMeta(tName, aName, cName, durSecs, art600) else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     suspend fun fetchLyrics(
         artist: String,
         title: String,
@@ -101,7 +190,11 @@ object LrcLibClient {
             // Launch asynchronous multi-script & editorial context resolver in parallel
             // so translations, Romanizations, and meanings are ready without blocking Tier 1
             val multiScriptDeferred = async {
-                queryEncryptedMultiScriptResolver(cleanArtist, cleanTitle)
+                if (isPublicAsianEndpointsEnabled) {
+                    queryEncryptedMultiScriptResolver(cleanArtist, cleanTitle)
+                } else {
+                    emptyList()
+                }
             }
             val editorialMeaningDeferred = async {
                 queryEncryptedEditorialSummary(cleanArtist, cleanTitle)
@@ -190,18 +283,54 @@ object LrcLibClient {
                 return@coroutineScope finalizeEnrichedLines(ovhBackup, editorial)
             }
 
+            // =========================================================================
+            // TIER 5: ALIGNED CATALOG RETRY (iTunes + Deezer + MusicBrainz normalization)
+            // =========================================================================
+            val alignedMeta = try {
+                MusicMetadataAligner.resolveAlignedMetadata(
+                    artistHint = cleanArtist,
+                    titleHint = cleanTitle,
+                    durationHintSecs = durationSecs
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (alignedMeta != null &&
+                (!alignedMeta.title.equals(cleanTitle, ignoreCase = true) ||
+                    (cleanArtist.isBlank() && alignedMeta.artist.isNotBlank()))
+            ) {
+                val alignedDuration = alignedMeta.durationSecs.takeIf { it > 0L } ?: durationSecs
+                val retryDirect = fetchLrcLibDirectGet(alignedMeta.artist, alignedMeta.title, alignedDuration)
+                if (retryDirect.isNotEmpty()) {
+                    val editorial = editorialMeaningDeferred.await()
+                    return@coroutineScope finalizeEnrichedLines(retryDirect, editorial)
+                }
+                val retrySearch = fetchLrcLibFallbackSearch("${alignedMeta.artist} ${alignedMeta.title}".trim(), alignedDuration)
+                if (retrySearch.isNotEmpty()) {
+                    val editorial = editorialMeaningDeferred.await()
+                    return@coroutineScope finalizeEnrichedLines(retrySearch, editorial)
+                }
+            }
+
             emptyList()
         }
     }
 
     /**
-     * Fetches high-resolution 600x600 album artwork via open iTunes Search metadata endpoint.
+     * Fetches high-resolution album artwork via aligned iTunes + Deezer metadata endpoints.
      */
     suspend fun fetchTrackCoverArt(artist: String, title: String): String = withContext(Dispatchers.IO) {
         val cleanArtist = sanitizeMetadataToken(artist)
         val cleanTitle = sanitizeMetadataToken(title)
         val query = "$cleanArtist $cleanTitle".trim()
         if (query.isBlank()) return@withContext ""
+
+        try {
+            val aligned = MusicMetadataAligner.resolveAlignedMetadata(cleanArtist, cleanTitle)
+            if (aligned != null && aligned.albumArtUrl.isNotBlank()) {
+                return@withContext aligned.albumArtUrl
+            }
+        } catch (_: Throwable) {}
 
         try {
             val encodedQuery = urlEncode(query)
@@ -287,15 +416,18 @@ object LrcLibClient {
                 val payload = response.body?.string() ?: return emptyList()
                 val array = JSONArray(payload)
                 var plainCandidate: List<TimedLine> = emptyList()
-                val syncedCandidates = mutableListOf<List<TimedLine>>()
+                var bestSyncedLines: List<TimedLine> = emptyList()
+                var bestSyncedScore = Int.MIN_VALUE
                 val cleanTarget = query.trim().lowercase()
-                val targetTokens = cleanTarget.split(Regex("""[\s\-_,.]+""")).filter { it.length > 1 }
+                val targetTokens = cleanTarget.split(Regex("""[\s\-_,.()\[\]]+""")).filter { it.length > 1 }
 
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
-                    val candTrack = obj.optString("trackName", "").trim().lowercase()
-                    val candArtist = obj.optString("artistName", "").trim().lowercase()
-                    val candCombined = "$candTrack $candArtist"
+                    val candTrack = obj.optString("trackName", "").trim()
+                    val candArtist = obj.optString("artistName", "").trim()
+                    val candAlbum = obj.optString("albumName", "").trim()
+                    val candDur = obj.optLong("duration", 0L)
+                    val candCombined = "${candTrack.lowercase()} ${candArtist.lowercase()}"
 
                     // Strict metadata match check: candidate must share major keywords with the search query
                     val isCandidateMatch = targetTokens.isEmpty() || targetTokens.any { token ->
@@ -307,9 +439,20 @@ object LrcLibClient {
                     if (synced.isNotEmpty()) {
                         val parsed = parseLrcText(synced)
                         if (parsed.isNotEmpty()) {
-                            // If this candidate has comprehensive full lyrics (>= 12 lines) and matches metadata, use it
-                            if (parsed.size >= 12 && (cleanTarget.contains(candTrack) || candTrack.contains(cleanTarget))) return parsed
-                            syncedCandidates.add(parsed)
+                            val score = scoreLyricsCandidateForQuery(
+                                candTitle = candTrack,
+                                candArtist = candArtist,
+                                candAlbum = candAlbum,
+                                candDurationSecs = candDur,
+                                lineCount = parsed.size,
+                                isSynced = true,
+                                query = query,
+                                preferredDurationSecs = durationSecs
+                            )
+                            if (score > bestSyncedScore) {
+                                bestSyncedScore = score
+                                bestSyncedLines = parsed
+                            }
                         }
                     }
                     if (plainCandidate.isEmpty()) {
@@ -319,8 +462,7 @@ object LrcLibClient {
                         }
                     }
                 }
-                // Return candidate with the most lines (avoiding truncated 1-2 line snippets)
-                syncedCandidates.maxByOrNull { it.size } ?: plainCandidate
+                if (bestSyncedLines.isNotEmpty()) bestSyncedLines else plainCandidate
             }
         } catch (e: Exception) {
             Log.w(TAG, "LRCLIB /api/search exception for $query: ${e.message}")
@@ -330,107 +472,144 @@ object LrcLibClient {
 
     /**
      * Searches all candidate synchronized and plain lyrics options for user selection,
-     * allowing users to fix incorrect, short, or out-of-sync lyrics.
+     * preserving remix/version modifiers (e.g. Remix, Slowed, Sped Up, Acoustic, Live),
+     * scoring duration/version alignment, and allowing users to fix out-of-sync or mismatched mixes.
      */
-    suspend fun searchLyricsCandidates(query: String): List<LyricsCandidate> = withContext(Dispatchers.IO) {
-        val cleanQuery = sanitizeMetadataToken(query).trim()
+    suspend fun searchLyricsCandidates(
+        query: String,
+        preferredDurationSecs: Long? = null
+    ): List<LyricsCandidate> = withContext(Dispatchers.IO) {
+        val cleanQuery = sanitizeSearchQueryKeepVersion(query).trim()
         if (cleanQuery.isBlank()) return@withContext emptyList()
         val encodedQuery = urlEncode(cleanQuery)
-        val endpoint = "${AesGcmEndpointVault.unseal(EndpointId.LRCLIB_SEARCH)}$encodedQuery"
+        val results = mutableListOf<LyricsCandidate>()
+        val usedIds = HashSet<Long>()
+        val dedupeKeys = HashSet<String>()
 
-        val request = Request.Builder()
-            .url(endpoint)
-            .header("User-Agent", AesGcmEndpointVault.unseal(EndpointId.LRCLIB_UA))
-            .build()
+        fun allocateUniqueId(seed: Long): Long {
+            var candidateId = if (seed <= 0L) (results.size + 1L) * 1009L else seed
+            while (!usedIds.add(candidateId)) {
+                candidateId += 1L
+            }
+            return candidateId
+        }
 
-        try {
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) return@withContext emptyList()
-                val payload = response.body?.string() ?: return@withContext emptyList()
-                val array = JSONArray(payload)
-                val results = mutableListOf<LyricsCandidate>()
-                for (i in 0 until array.length()) {
-                    val obj = array.getJSONObject(i)
-                    val id = obj.optLong("id", i.toLong())
-                    val trackName = obj.optString("trackName", "")
-                    val artistName = obj.optString("artistName", "")
-                    val albumName = obj.optString("albumName", "")
-                    val duration = obj.optLong("duration", 0L)
-                    val synced = obj.optString("syncedLyrics", "").trim()
-                    val plain = obj.optString("plainLyrics", "").trim()
+        fun addCandidateIfUnique(candidate: LyricsCandidate) {
+            val key = "${candidate.title.trim().lowercase()}|${candidate.artist.trim().lowercase()}|${candidate.durationSecs}|${candidate.lineCount}|${candidate.isSynced}"
+            if (dedupeKeys.add(key)) {
+                results.add(candidate)
+            }
+        }
 
-                    val (parsedLines, isSynced) = when {
-                        synced.isNotEmpty() -> Pair(parseLrcText(synced), true)
-                        plain.isNotEmpty() -> Pair(synthesizeProportionalTimestamps(plain, duration), false)
-                        else -> Pair(emptyList<TimedLine>(), false)
-                    }
+        fun queryLrcLibIntoResults(searchUrlQuery: String) {
+            if (searchUrlQuery.isBlank()) return
+            val endpoint = "${AesGcmEndpointVault.unseal(EndpointId.LRCLIB_SEARCH)}${urlEncode(searchUrlQuery)}"
+            val request = Request.Builder()
+                .url(endpoint)
+                .header("User-Agent", AesGcmEndpointVault.unseal(EndpointId.LRCLIB_UA))
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return
+                    val payload = response.body?.string() ?: return
+                    val array = JSONArray(payload)
+                    for (i in 0 until array.length()) {
+                        val obj = array.getJSONObject(i)
+                        val rawId = obj.optLong("id", (i + 1).toLong())
+                        val trackName = obj.optString("trackName", "")
+                        val artistName = obj.optString("artistName", "")
+                        val albumName = obj.optString("albumName", "")
+                        val duration = obj.optLong("duration", 0L)
+                        val synced = obj.optString("syncedLyrics", "").trim()
+                        val plain = obj.optString("plainLyrics", "").trim()
 
-                    if (parsedLines.isNotEmpty() && trackName.isNotBlank()) {
-                        results.add(
-                            LyricsCandidate(
-                                id = id,
-                                title = trackName,
-                                artist = artistName,
-                                album = albumName,
-                                durationSecs = duration,
-                                lineCount = parsedLines.size,
-                                isSynced = isSynced,
-                                lyrics = parsedLines,
-                                source = if (isSynced) "Verified Sync Engine (Synced)" else "Verified Sync Engine (Plain)"
+                        val (parsedLines, isSynced) = when {
+                            synced.isNotEmpty() -> Pair(parseLrcText(synced), true)
+                            plain.isNotEmpty() -> Pair(synthesizeProportionalTimestamps(plain, duration), false)
+                            else -> Pair(emptyList<TimedLine>(), false)
+                        }
+
+                        if (parsedLines.isNotEmpty() && trackName.isNotBlank()) {
+                            addCandidateIfUnique(
+                                LyricsCandidate(
+                                    id = allocateUniqueId(rawId),
+                                    title = trackName,
+                                    artist = artistName,
+                                    album = albumName,
+                                    durationSecs = duration,
+                                    lineCount = parsedLines.size,
+                                    isSynced = isSynced,
+                                    lyrics = parsedLines,
+                                    source = if (isSynced) "Verified Sync Engine (Synced)" else "Verified Sync Engine (Plain)"
+                                )
                             )
-                        )
+                        }
                     }
                 }
+            } catch (e: Throwable) {
+                Log.w(TAG, "LRCLIB candidate query error for $searchUrlQuery: ${e.message}")
+            }
+        }
 
-                // If Asian/multilingual public endpoints are enabled, also query KuGou candidates for broad coverage
-                if (isPublicAsianEndpointsEnabled) {
-                    try {
-                        val searchBase = AesGcmEndpointVault.unseal(EndpointId.KUGOU_SEARCH)
-                        val downloadBase = AesGcmEndpointVault.unseal(EndpointId.KUGOU_DOWNLOAD)
-                        if (searchBase.isNotBlank() && downloadBase.isNotBlank()) {
-                            val kgUrl = "$searchBase?ver=1&man=yes&client=pc&keyword=$encodedQuery"
-                            val kgReq = Request.Builder()
-                                .url(kgUrl)
-                                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-                                .build()
-                            fastFallbackClient.newCall(kgReq).execute().use { kgResp ->
-                                if (kgResp.isSuccessful) {
-                                    val kgBody = kgResp.body?.string().orEmpty()
-                                    val kgCandidates = JSONObject(kgBody).optJSONArray("candidates")
-                                    if (kgCandidates != null) {
-                                        val maxCand = kgCandidates.length().coerceAtMost(3)
-                                        for (k in 0 until maxCand) {
-                                            val cand = kgCandidates.getJSONObject(k)
-                                            val cId = cand.optString("id", "")
-                                            val cKey = cand.optString("accesskey", "")
-                                            val song = cand.optString("song", "")
-                                            val singer = cand.optString("singer", "")
-                                            val dur = cand.optLong("duration", 0L) / 1000L
-                                            if (cId.isNotBlank() && cKey.isNotBlank()) {
-                                                val dlUrl = "$downloadBase?ver=1&client=pc&id=$cId&accesskey=$cKey&fmt=lrc&charset=utf8"
-                                                val dlReq = Request.Builder().url(dlUrl).header("User-Agent", "Mozilla/5.0").build()
-                                                fastFallbackClient.newCall(dlReq).execute().use { dlResp ->
-                                                    if (dlResp.isSuccessful) {
-                                                        val dlBody = dlResp.body?.string().orEmpty()
-                                                        val b64 = JSONObject(dlBody).optString("content", "")
-                                                        if (b64.isNotBlank()) {
-                                                            val rawLrc = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
-                                                            val lines = parseLrcText(rawLrc)
-                                                            if (lines.isNotEmpty()) {
-                                                                results.add(
-                                                                    LyricsCandidate(
-                                                                        id = (cId.hashCode().toLong() and 0x7FFFFFFF),
-                                                                        title = song.ifBlank { cleanQuery },
-                                                                        artist = singer,
-                                                                        durationSecs = dur,
-                                                                        lineCount = lines.size,
-                                                                        isSynced = true,
-                                                                        lyrics = lines,
-                                                                        source = "Multilingual Sync Engine"
-                                                                    )
-                                                                )
-                                                            }
-                                                        }
+        queryLrcLibIntoResults(cleanQuery)
+
+        // If user searched a specific remix/version tag and exact query returned very few matches,
+        // also fetch base title matches so the user can compare mix vs original timing.
+        val strippedBaseQuery = sanitizeMetadataToken(cleanQuery)
+            .replace(Regex("""(?i)\b(?:remix|slowed|sped\s*up|speed\s*up|nightcore|reverb|acoustic|live|unplugged|cover|instrumental|extended|radio\s*edit|club\s*mix|lofi|lo-fi|clean|explicit)\b"""), "")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+        if (results.size < 3 && strippedBaseQuery.isNotBlank() && !strippedBaseQuery.equals(cleanQuery, ignoreCase = true)) {
+            queryLrcLibIntoResults(strippedBaseQuery)
+        }
+
+        // If Asian/multilingual public endpoints are enabled, also query KuGou candidates for broad coverage
+        if (isPublicAsianEndpointsEnabled) {
+            try {
+                val searchBase = AesGcmEndpointVault.unseal(EndpointId.KUGOU_SEARCH)
+                val downloadBase = AesGcmEndpointVault.unseal(EndpointId.KUGOU_DOWNLOAD)
+                if (searchBase.isNotBlank() && downloadBase.isNotBlank()) {
+                    val kgUrl = "$searchBase?ver=1&man=yes&client=pc&keyword=$encodedQuery"
+                    val kgReq = Request.Builder()
+                        .url(kgUrl)
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                        .build()
+                    fastFallbackClient.newCall(kgReq).execute().use { kgResp ->
+                        if (kgResp.isSuccessful) {
+                            val kgBody = kgResp.body?.string().orEmpty()
+                            val kgCandidates = JSONObject(kgBody).optJSONArray("candidates")
+                            if (kgCandidates != null) {
+                                val maxCand = kgCandidates.length().coerceAtMost(3)
+                                for (k in 0 until maxCand) {
+                                    val cand = kgCandidates.getJSONObject(k)
+                                    val cId = cand.optString("id", "")
+                                    val cKey = cand.optString("accesskey", "")
+                                    val song = cand.optString("song", "").ifBlank { cand.optString("songname", "") }
+                                    val singer = cand.optString("singer", "")
+                                    val dur = cand.optLong("duration", 0L) / 1000L
+                                    if (cId.isNotBlank() && cKey.isNotBlank()) {
+                                        val dlUrl = "$downloadBase?ver=1&client=pc&id=$cId&accesskey=$cKey&fmt=lrc&charset=utf8"
+                                        val dlReq = Request.Builder().url(dlUrl).header("User-Agent", "Mozilla/5.0").build()
+                                        fastFallbackClient.newCall(dlReq).execute().use { dlResp ->
+                                            if (dlResp.isSuccessful) {
+                                                val dlBody = dlResp.body?.string().orEmpty()
+                                                val b64 = JSONObject(dlBody).optString("content", "")
+                                                if (b64.isNotBlank()) {
+                                                    val rawLrc = String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+                                                    val lines = parseLrcText(rawLrc)
+                                                    if (lines.isNotEmpty()) {
+                                                        addCandidateIfUnique(
+                                                            LyricsCandidate(
+                                                                id = allocateUniqueId(cId.hashCode().toLong() and 0x7FFFFFFFL),
+                                                                title = song.ifBlank { cleanQuery },
+                                                                artist = singer,
+                                                                durationSecs = dur,
+                                                                lineCount = lines.size,
+                                                                isSynced = true,
+                                                                lyrics = lines,
+                                                                source = "Multilingual Sync Engine"
+                                                            )
+                                                        )
                                                     }
                                                 }
                                             }
@@ -439,18 +618,39 @@ object LrcLibClient {
                                 }
                             }
                         }
-                    } catch (e: Throwable) {
-                        Log.w(TAG, "KuGou candidate search skipped: ${e.message}")
                     }
                 }
-
-                // Prioritize synced candidates with most lines
-                results.sortedWith(compareByDescending<LyricsCandidate> { it.isSynced }.thenByDescending { it.lineCount })
+            } catch (e: Throwable) {
+                Log.w(TAG, "KuGou candidate search skipped: ${e.message}")
             }
-        } catch (e: Throwable) {
-            Log.w(TAG, "searchLyricsCandidates error for $cleanQuery: ${e.message}")
-            emptyList()
         }
+
+        // Fallback: Resolve via iTunes track search if primary candidate engines returned nothing
+        if (results.isEmpty()) {
+            val resolvedMeta = queryItunesTrackMeta(cleanQuery)
+            if (resolvedMeta != null) {
+                val refined = "${resolvedMeta.first} ${resolvedMeta.second}".trim()
+                if (!refined.equals(cleanQuery, ignoreCase = true)) {
+                    queryLrcLibIntoResults(refined)
+                }
+            }
+        }
+
+        // Rank synced candidates first, then version + duration relevance, then full line count
+        results.sortedWith(
+            compareByDescending<LyricsCandidate> {
+                scoreLyricsCandidateForQuery(
+                    candTitle = it.title,
+                    candArtist = it.artist,
+                    candAlbum = it.album,
+                    candDurationSecs = it.durationSecs,
+                    lineCount = it.lineCount,
+                    isSynced = it.isSynced,
+                    query = cleanQuery,
+                    preferredDurationSecs = preferredDurationSecs
+                )
+            }.thenByDescending { it.lineCount }
+        )
     }
 
     private fun decodeLrcLibJsonObject(json: JSONObject, durationSecs: Long?): List<TimedLine> {
@@ -756,7 +956,7 @@ object LrcLibClient {
 
                     for (i in 0 until candidates.length()) {
                         val cand = candidates.getJSONObject(i)
-                        val songName = cand.optString("songname", "").trim().lowercase()
+                        val songName = cand.optString("songname", "").ifBlank { cand.optString("song", "") }.trim().lowercase()
                         // Ensure the candidate songname contains the requested title keywords
                         if (lowerTarget.isNotBlank() && !songName.contains(lowerTarget) && !lowerTarget.contains(songName)) {
                             continue
@@ -1382,12 +1582,103 @@ object LrcLibClient {
         }
     }
 
-    private fun sanitizeMetadataToken(raw: String): String {
-        return raw
+    private val VERSION_MODIFIER_KEYWORDS = listOf(
+        "remix", "slowed", "sped up", "speed up", "nightcore", "reverb",
+        "acoustic", "live", "unplugged", "cover", "instrumental",
+        "radio edit", "extended", "club mix", "vip", "lofi", "lo-fi", "mashup"
+    )
+
+    fun scoreLyricsCandidateForQuery(
+        candTitle: String,
+        candArtist: String,
+        candAlbum: String,
+        candDurationSecs: Long,
+        lineCount: Int,
+        isSynced: Boolean,
+        query: String,
+        preferredDurationSecs: Long? = null
+    ): Int {
+        var score = 0
+        if (isSynced) score += 200 else score += 20
+        score += when {
+            lineCount >= 18 -> 45
+            lineCount >= 12 -> 30
+            lineCount >= 6 -> 12
+            else -> -15
+        }
+
+        val lowerQuery = query.lowercase()
+        val lowerCandMeta = "${candTitle.lowercase()} ${candAlbum.lowercase()} ${candArtist.lowercase()}"
+        val requestedModifiers = VERSION_MODIFIER_KEYWORDS.filter { lowerQuery.contains(it) }
+        val candidateModifiers = VERSION_MODIFIER_KEYWORDS.filter { lowerCandMeta.contains(it) }
+
+        if (requestedModifiers.isNotEmpty()) {
+            val matched = requestedModifiers.count { lowerCandMeta.contains(it) }
+            score += matched * 55
+            if (matched == 0 && candidateModifiers.isNotEmpty()) {
+                score -= 20
+            }
+        } else if (candidateModifiers.isNotEmpty()) {
+            // Avoid accidentally preferring a remix/slowed/live cut when user didn't ask for one
+            score -= 35
+        }
+
+        if (preferredDurationSecs != null && preferredDurationSecs > 0L && candDurationSecs > 0L) {
+            val diff = abs(candDurationSecs - preferredDurationSecs)
+            score += when {
+                diff <= 5L -> 60
+                diff <= 12L -> 35
+                diff <= 20L -> 12
+                diff > 35L -> -35
+                else -> -10
+            }
+        }
+
+        return score
+    }
+
+    fun sanitizeSearchQueryKeepVersion(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("""(?i)\((?:official\s*(?:music\s*)?(?:video|audio|visualizer|lyric\s*video)|lyrics|hd|4k).*?\)"""), "")
+            .replace(Regex("""(?i)\[(?:official\s*(?:music\s*)?(?:video|audio|visualizer|lyric\s*video)|lyrics|hd|4k).*?\]"""), "")
+            .replace(Regex("""\s{2,}"""), " ")
+            .trim()
+        val lower = cleaned.lowercase()
+        return if (
+            lower == "unknown" ||
+            lower == "unknown artist" ||
+            lower == "music player" ||
+            lower == "external source" ||
+            lower == "manual search" ||
+            lower == "song identifier" ||
+            lower == "various artists"
+        ) {
+            ""
+        } else {
+            cleaned
+        }
+    }
+
+    fun sanitizeMetadataToken(raw: String): String {
+        val cleaned = raw
             .replace(Regex("""(?i)\((?:feat|ft|official|lyrics|audio|video|visualizer|remaster).*?\)"""), "")
             .replace(Regex("""(?i)\[(?:feat|ft|official|lyrics|audio|video|visualizer|remaster).*?\]"""), "")
             .replace(Regex("""(?i)-\s*(?:official|remastered|single|version).*?$"""), "")
             .trim()
+        val lower = cleaned.lowercase()
+        return if (
+            lower == "unknown" ||
+            lower == "unknown artist" ||
+            lower == "music player" ||
+            lower == "external source" ||
+            lower == "manual search" ||
+            lower == "song identifier" ||
+            lower == "various artists"
+        ) {
+            ""
+        } else {
+            cleaned
+        }
     }
 
     private fun urlEncode(value: String): String {

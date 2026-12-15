@@ -36,6 +36,8 @@ fun PrivacyPolicyDialog(
         Surface(
             modifier = Modifier
                 .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
                 .padding(16.dp)
                 .testTag("privacy_policy_dialog"),
             shape = RoundedCornerShape(24.dp),
@@ -54,7 +56,7 @@ fun PrivacyPolicyDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Box(
                             modifier = Modifier
                                 .size(40.dp)
@@ -78,9 +80,9 @@ fun PrivacyPolicyDialog(
                                 color = Color.White
                             )
                             Text(
-                                text = "Last Updated: October 2026 • Zero Personal Data Collection",
+                                text = "Last Updated: December 2026 • Cloud Account, Song Recognition & Local Sync",
                                 fontSize = 11.sp,
-                                color = Color.Gray
+                                color = Color.LightGray.copy(alpha = 0.72f)
                             )
                         }
                     }
@@ -88,7 +90,7 @@ fun PrivacyPolicyDialog(
                     IconButton(
                         onClick = onDismiss,
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(48.dp)
                             .background(Color.White.copy(alpha = 0.08f), CircleShape)
                             .testTag("close_privacy_dialog")
                     ) {
@@ -125,7 +127,7 @@ fun PrivacyPolicyDialog(
                             Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = theme.primaryColor, modifier = Modifier.size(24.dp))
                             Spacer(modifier = Modifier.width(12.dp))
                             Text(
-                                text = "Zero personal data collection. No accounts required. Only track title, artist, and duration are used on-demand to retrieve synchronized lyrics.",
+                                text = "Core lyrics sync works without an account. Signing in with Google, Microsoft, or Facebook is optional and only stores your user ID, name, email, and Premium entitlement status.",
                                 fontSize = 12.sp,
                                 color = Color.White.copy(alpha = 0.9f),
                                 lineHeight = 16.sp
@@ -146,15 +148,19 @@ fun PrivacyPolicyDialog(
                     BulletPoint("Track Duration in seconds (e.g. 214s) for synchronization matching")
                     Spacer(modifier = Modifier.height(6.dp))
                     DisclosureParagraph(
-                        "No user identifiers, device IDs, advertising IDs, IP tracking, GPS locations, or contacts are ever collected, stored, or sent."
+                        "When retrieving synchronized lyrics, track metadata, and cover art via public catalogs (LRCLIB, Apple iTunes, Deezer, MusicBrainz, and optional community endpoints), AuraLyrics transmits ONLY track title, artist name, and duration."
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    DisclosureParagraph(
+                        "No advertising IDs, GPS locations, contacts, or personal messages are ever collected, stored, or sold."
                     )
 
                     Spacer(modifier = Modifier.height(18.dp))
 
-                    // SECTION 2: ANONYMOUS LYRICS SYNCHRONIZATION
-                    DisclosureSectionHeader("2. ANONYMOUS LYRICS SYNCHRONIZATION", theme.primaryColor)
+                    // SECTION 2: OPTIONAL CLOUD ACCOUNT & PREMIUM STATUS
+                    DisclosureSectionHeader("2. OPTIONAL ACCOUNT & PREMIUM ENTITLEMENT", theme.primaryColor)
                     DisclosureParagraph(
-                        "AuraLyrics performs on-demand anonymous track lookups solely to match synchronized lyric timestamps and track visuals for your active playback. Lookups are stateless and contain zero user, account, or device identifiers."
+                        "If you choose to sign in via Google, Microsoft, or Facebook (powered by Firebase Authentication and Cloud Firestore), we store only your Firebase User ID, display name, email address, sign-in provider, and Premium entitlement tier so your Pro status syncs across sessions. On-device motion and light sensors used by OLED Power Saver run strictly locally in memory."
                     )
 
                     Spacer(modifier = Modifier.height(18.dp))
@@ -189,9 +195,9 @@ fun PrivacyPolicyDialog(
                     PermissionItem(
                         icon = Icons.Default.Mic,
                         title = "Record Audio / Microphone (RECORD_AUDIO — Optional)",
-                        badge = "TRANSIENT RAM ONLY",
+                        badge = "ON-DEMAND TRANSIENT CLIP",
                         badgeColor = Color(0xFFFFB300),
-                        explanation = "Used only for ambient acoustic song recognition when detecting music playing nearby. Audio is analyzed in transient RAM memory and immediately discarded. Never saved to storage, never uploaded to servers."
+                        explanation = "Used solely when you tap Identify Song to detect music playing nearby. A brief (~5 second) transient audio clip is held in memory, fingerprinted over encrypted HTTPS TLS via the AudD music recognition API (or transcribed on-device with Android SpeechRecognizer and matched against public LRCLIB lyrics) to identify track title, artist, and exact timestamp, and immediately discarded. Audio is never saved to storage, never logged, and never used for advertising."
                     )
 
                     Spacer(modifier = Modifier.height(18.dp))
@@ -298,10 +304,10 @@ private fun PermissionItem(
                         .background(badgeColor.copy(alpha = 0.15f), RoundedCornerShape(4.dp))
                         .padding(horizontal = 5.dp, vertical = 2.dp)
                 ) {
-                    Text(badge, color = badgeColor, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                    Text(badge, color = badgeColor, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(explanation, fontSize = 10.5.sp, color = Color.Gray, lineHeight = 14.sp)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(explanation, fontSize = 11.5.sp, color = Color.LightGray.copy(alpha = 0.8f), lineHeight = 15.5.sp)
             }
         }
     }

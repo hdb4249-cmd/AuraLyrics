@@ -235,9 +235,9 @@ object AudioFingerprintModule {
                 }
             }
 
-            if (peakVotes >= 4) {
-                val score = (peakVotes.toFloat() / (capturedHashes.size * 0.4f)).coerceIn(0.55f, 0.98f)
-                if (score > winningConfidence) {
+            if (peakVotes >= 8) {
+                val score = (peakVotes.toFloat() / (capturedHashes.size * 0.45f)).coerceIn(0f, 0.98f)
+                if (score >= 0.65f && score > winningConfidence) {
                     winningConfidence = score
                     winningSong = candidate
                     winningOffsetMs = (peakBinKey * 200L).coerceAtLeast(0L)

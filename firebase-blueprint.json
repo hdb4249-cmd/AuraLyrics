@@ -1,0 +1,66 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "User Account",
+      "description": "Authenticated user profile and cloud Premium entitlement status synced via Firebase Auth (Google, Microsoft, Facebook).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the signed-in user"
+        },
+        "email": {
+          "type": "string",
+          "description": "Account email address"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from identity provider"
+        },
+        "providerId": {
+          "type": "string",
+          "description": "Identity provider ID (google.com, microsoft.com, facebook.com)"
+        },
+        "premiumActive": {
+          "type": "boolean",
+          "description": "Server-controlled flag indicating whether the account has active Premium entitlement"
+        },
+        "premiumTier": {
+          "type": "string",
+          "description": "Entitlement tier (free, pro, lifetime)"
+        },
+        "premiumSource": {
+          "type": "string",
+          "description": "Origin of entitlement (none, play_billing, admin_grant, promo)"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user account record was first created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last account metadata sync"
+        }
+      },
+      "required": [
+        "userId",
+        "email",
+        "displayName",
+        "providerId",
+        "premiumActive",
+        "premiumTier",
+        "premiumSource",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserAccount",
+      "description": "Per-user account document storing profile metadata and read-only cloud Premium entitlement status"
+    }
+  }
+}

@@ -227,4 +227,18 @@ class LyricsSyncTest {
         assertEquals(-1, emptyIdx)
         assertEquals(0f, repository.computeIntraLineProgress(emptyList(), emptyIdx, 50000L), 0.001f)
     }
+
+    @Test
+    fun testSequentialForwardLineProgression() {
+        val timestamps = listOf(10000L, 20000L, 30000L, 45000L)
+        val observedIndices = timestamps.map { ts ->
+            repository.mapTimestampToActiveLyric(
+                timestampMs = ts,
+                lyricsList = sampleLyrics,
+                durationMs = 60000L,
+                isPlaying = true
+            ).activeIndex
+        }
+        assertEquals(listOf(0, 1, 2, 3), observedIndices)
+    }
 }

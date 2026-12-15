@@ -156,14 +156,24 @@ fun LyricsTypographySettings(
             // Weight Selection Grid/Row
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val activeFg = if (0.299f * theme.primaryColor.red + 0.587f * theme.primaryColor.green + 0.114f * theme.primaryColor.blue > 0.52f) Color.Black else Color.White
                 weightOptions.forEach { (name, weightVal) ->
                     val isSelected = fontWeightName.equals(name, ignoreCase = true)
+                    val shortLabel = when (name) {
+                        "Normal" -> "Norm"
+                        "Medium" -> "Med"
+                        "SemiBold" -> "Semi"
+                        "Bold" -> "Bold"
+                        "ExtraBold" -> "Heavy"
+                        "Black" -> "Black"
+                        else -> name.take(5)
+                    }
                     Box(
                         modifier = Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(
                                 if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.06f)
@@ -180,17 +190,18 @@ fun LyricsTypographySettings(
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
                                 text = "Aa",
-                                fontSize = 12.sp,
+                                fontSize = 13.sp,
                                 fontWeight = weightVal,
                                 fontFamily = fontFamily,
                                 color = if (isSelected) activeFg else Color.White
                             )
                             Text(
-                                text = name.take(5),
-                                fontSize = 8.5.sp,
+                                text = shortLabel,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (isSelected) activeFg.copy(alpha = 0.85f) else Color.LightGray,
-                                maxLines = 1
+                                color = if (isSelected) activeFg.copy(alpha = 0.9f) else Color.LightGray,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -232,7 +243,7 @@ fun LyricsTypographySettings(
                     val isSelected = fontSize.toInt() == presetSize.toInt()
                     FilledTonalButton(
                         onClick = { onFontSizeChanged(presetSize) },
-                        modifier = Modifier.weight(1f).heightIn(min = 38.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f),
                             contentColor = if (isSelected) activeFg else Color.White
@@ -242,7 +253,7 @@ fun LyricsTypographySettings(
                     ) {
                         Text(
                             text = label,
-                            fontSize = 10.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -251,7 +262,7 @@ fun LyricsTypographySettings(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             // Continuous Fine Slider (14sp .. 36sp)
             Slider(
@@ -266,7 +277,6 @@ fun LyricsTypographySettings(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(24.dp)
                     .testTag("lyrics_font_size_slider")
             )
 
@@ -274,9 +284,9 @@ fun LyricsTypographySettings(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("14sp (Small)", fontSize = 8.5.sp, color = Color.Gray)
-                Text("24sp (Standard)", fontSize = 8.5.sp, color = Color.Gray)
-                Text("36sp (Karaoke)", fontSize = 8.5.sp, color = Color.Gray)
+                Text("14sp (Small)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
+                Text("24sp (Standard)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
+                Text("36sp (Karaoke)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
             }
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -288,21 +298,22 @@ fun LyricsTypographySettings(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color.White.copy(alpha = 0.05f))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Text(
-                            text = "ALL CAPS LYRICS",
-                            fontSize = 11.sp,
+                            text = "ALL CAPS Lyrics Display",
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
                         Text(
-                            text = "Render all synced lyric lines in UPPERCASE",
-                            fontSize = 9.5.sp,
-                            color = Color.White.copy(alpha = 0.6f)
+                            text = "Render all lyrics in main stage, overlay, and AOD in UPPERCASE",
+                            fontSize = 11.sp,
+                            color = Color.LightGray.copy(alpha = 0.75f),
+                            lineHeight = 14.sp
                         )
                     }
                     val switchThumbFg = if (0.299f * theme.primaryColor.red + 0.587f * theme.primaryColor.green + 0.114f * theme.primaryColor.blue > 0.52f) Color.Black else Color.White
@@ -313,7 +324,8 @@ fun LyricsTypographySettings(
                             checkedThumbColor = switchThumbFg,
                             checkedTrackColor = theme.primaryColor,
                             uncheckedTrackColor = Color.White.copy(alpha = 0.2f)
-                        )
+                        ),
+                        modifier = Modifier.testTag("all_caps_switch_typography")
                     )
                 }
                 Spacer(modifier = Modifier.height(14.dp))

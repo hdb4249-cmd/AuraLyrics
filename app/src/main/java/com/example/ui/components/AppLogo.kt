@@ -51,13 +51,13 @@ fun AppLogoIcon(
         if (showGlow) {
             Box(
                 modifier = Modifier
-                    .size(size * 0.95f)
-                    .blur(size * 0.28f)
+                    .size(size * 1.15f)
                     .background(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                cyanColor.copy(alpha = 0.5f),
-                                neonPurple.copy(alpha = 0.35f),
+                                cyanColor.copy(alpha = 0.42f),
+                                neonPurple.copy(alpha = 0.24f),
+                                neonPurple.copy(alpha = 0.08f),
                                 Color.Transparent
                             )
                         ),
@@ -310,18 +310,18 @@ fun AnimatedAppLogo(
             modifier = Modifier.size(160.dp),
             contentAlignment = Alignment.Center
         ) {
-            // Ambient Aura
+            // Ambient Aura (smooth multi-stop radial gradient without offscreen GPU blur stall)
             Box(
                 modifier = Modifier
-                    .size(140.dp)
+                    .size(160.dp)
                     .scale(auraScale.value)
                     .alpha(auraAlpha.value)
-                    .blur(36.dp)
                     .background(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                cyanColor.copy(alpha = 0.6f),
-                                neonPurple.copy(alpha = 0.45f),
+                                cyanColor.copy(alpha = 0.48f),
+                                neonPurple.copy(alpha = 0.30f),
+                                neonPurple.copy(alpha = 0.10f),
                                 Color.Transparent
                             )
                         ),

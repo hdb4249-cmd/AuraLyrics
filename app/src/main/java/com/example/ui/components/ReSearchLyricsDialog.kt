@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,20 +18,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -54,9 +58,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -66,10 +73,28 @@ import com.example.api.LyricsCandidate
 import com.example.service.MediaStateHolder
 import com.example.ui.LyricsViewModel
 import com.example.ui.theme.VisualThemePreset
+import kotlin.math.abs
+
+private val VERSION_MODIFIER_CHIPS = listOf(
+    "All" to "",
+    "Remix" to "remix",
+    "Slowed" to "slowed",
+    "Sped Up" to "sped up",
+    "Acoustic" to "acoustic",
+    "Live" to "live",
+    "Cover" to "cover"
+)
+
+private fun stripVersionTagsForBaseQuery(raw: String): String {
+    return raw
+        .replace(Regex("""(?i)\b(?:remix|slowed|sped\s*up|speed\s*up|nightcore|reverb|acoustic|live|unplugged|cover|instrumental)\b"""), "")
+        .replace(Regex("""\s{2,}"""), " ")
+        .trim()
+}
 
 /**
- * Interactive Dialog that enables users to re-search lyrics, resolve truncated/short
- * lyrics, and pick alternate candidate versions with verified line counts and timing sync.
+ * Interactive Dialog that enables users to re-search lyrics, resolve truncated/short or
+ * out-of-sync lyrics, and pick exact song versions (remixes, slowed, sped up, acoustic, live).
  */
 @Composable
 fun ReSearchLyricsDialog(
@@ -79,25 +104,32 @@ fun ReSearchLyricsDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    var queryText by remember {
-        mutableStateOf(
-            if (initialQuery.isNotBlank()) initialQuery.trim()
-            else {
-                val t = viewModel.currentTitle.value
-                val a = viewModel.currentArtist.value
-                "$t $a".trim()
-            }
-        )
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val resolvedInitial = remember(initialQuery) {
+        if (initialQuery.isNotBlank()) initialQuery.trim()
+        else {
+            val t = viewModel.currentTitle.value
+            val a = viewModel.currentArtist.value
+            "$t $a".trim()
+        }
     }
+    var queryText by remember { mutableStateOf(resolvedInitial) }
+    var selectedVersionTag by remember { mutableStateOf("") }
 
     val candidates by viewModel.lyricsCandidates.collectAsState()
     val isSearching by viewModel.isSearchingCandidates.collectAsState()
+    val activeDurationMs by viewModel.duration.collectAsState()
+    val activeDurationSecs = remember(activeDurationMs) { activeDurationMs / 1000L }
 
-    // Trigger initial search automatically when dialog opens if candidates are empty
-    LaunchedEffect(Unit) {
-        if (queryText.isNotBlank() && candidates.isEmpty()) {
-            viewModel.searchLyricsCandidates(queryText)
+    // Trigger initial search automatically when dialog opens
+    LaunchedEffect(resolvedInitial) {
+        if (resolvedInitial.isNotBlank()) {
+            viewModel.searchLyricsCandidates(resolvedInitial)
         }
+    }
+
+    val dialogBg = remember(theme.backgroundColor) {
+        lerp(Color(0xFF0B0D16), theme.backgroundColor, 0.55f).copy(alpha = 0.96f)
     }
 
     Dialog(
@@ -106,12 +138,15 @@ fun ReSearchLyricsDialog(
     ) {
         Card(
             modifier = Modifier
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .imePadding()
                 .fillMaxWidth(0.92f)
-                .heightIn(max = 620.dp)
+                .heightIn(max = 680.dp)
                 .testTag("research_lyrics_dialog"),
             shape = RoundedCornerShape(26.dp),
-            colors = CardDefaults.cardColors(containerColor = Color(0xF50B0D16)),
-            border = BorderStroke(1.5.dp, theme.primaryColor.copy(alpha = 0.6f))
+            colors = CardDefaults.cardColors(containerColor = dialogBg),
+            border = BorderStroke(1.5.dp, theme.primaryColor.copy(alpha = 0.65f))
         ) {
             Column(
                 modifier = Modifier
@@ -124,7 +159,7 @@ fun ReSearchLyricsDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -143,34 +178,35 @@ fun ReSearchLyricsDialog(
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = "RE-SEARCH LYRICS",
+                                text = "FIND EXACT VERSION & SYNC",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Black,
-                                letterSpacing = 1.sp,
+                                letterSpacing = 0.9.sp,
                                 color = Color.White
                             )
                             Text(
-                                text = "Fix short or out-of-sync lyrics with alternate versions",
-                                fontSize = 10.sp,
-                                color = Color.White.copy(alpha = 0.6f)
+                                text = "Not the version you're listening to? Search exact mix, remix, or adjust timing",
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.sp,
+                                color = Color.LightGray.copy(alpha = 0.78f)
                             )
                         }
                     }
 
                     IconButton(
                         onClick = onDismiss,
-                        modifier = Modifier.size(40.dp).testTag("close_research_dialog_button")
+                        modifier = Modifier.size(48.dp).testTag("close_research_dialog_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "Close",
-                            tint = Color.White.copy(alpha = 0.7f),
+                            tint = Color.White.copy(alpha = 0.8f),
                             modifier = Modifier.size(20.dp)
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 // Search Input & Execute Row
                 Row(
@@ -180,15 +216,29 @@ fun ReSearchLyricsDialog(
                 ) {
                     OutlinedTextField(
                         value = queryText,
-                        onValueChange = { queryText = it },
+                        onValueChange = {
+                            queryText = it
+                            selectedVersionTag = ""
+                        },
                         placeholder = {
-                            Text("Song title & artist...", fontSize = 12.sp, color = Color.Gray)
+                            Text("Song title, remix, slowed, or artist...", fontSize = 12.sp, color = Color.Gray)
                         },
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = 52.dp)
                             .testTag("research_query_input"),
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                keyboardController?.hide()
+                                if (queryText.isBlank()) {
+                                    Toast.makeText(context, "Please enter a search query", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    viewModel.searchLyricsCandidates(queryText)
+                                }
+                            }
+                        ),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = theme.primaryColor,
                             unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
@@ -200,6 +250,7 @@ fun ReSearchLyricsDialog(
                     val searchBtnFg = if (0.299f * theme.primaryColor.red + 0.587f * theme.primaryColor.green + 0.114f * theme.primaryColor.blue > 0.52f) Color.Black else Color.White
                     Button(
                         onClick = {
+                            keyboardController?.hide()
                             if (queryText.isBlank()) {
                                 Toast.makeText(context, "Please enter a search query", Toast.LENGTH_SHORT).show()
                             } else {
@@ -240,49 +291,112 @@ fun ReSearchLyricsDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Quick Version / Remix Modifier Chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val chipFg = if (0.299f * theme.primaryColor.red + 0.587f * theme.primaryColor.green + 0.114f * theme.primaryColor.blue > 0.52f) Color.Black else Color.White
+                    VERSION_MODIFIER_CHIPS.forEach { (label, token) ->
+                        val isChipActive = selectedVersionTag == token
+                        Surface(
+                            onClick = {
+                                selectedVersionTag = token
+                                val base = stripVersionTagsForBaseQuery(queryText).ifBlank { stripVersionTagsForBaseQuery(resolvedInitial) }
+                                val updated = if (token.isBlank()) base else "$base $token".trim()
+                                queryText = updated
+                                if (updated.isNotBlank()) {
+                                    viewModel.searchLyricsCandidates(updated)
+                                }
+                            },
+                            shape = RoundedCornerShape(50),
+                            color = if (isChipActive) theme.primaryColor else Color.White.copy(alpha = 0.07f),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isChipActive) theme.primaryColor else theme.primaryColor.copy(alpha = 0.30f)
+                            ),
+                            modifier = Modifier
+                                .heightIn(min = 44.dp)
+                                .testTag("version_chip_${label.lowercase().replace(" ", "_")}")
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isChipActive) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    color = if (isChipActive) chipFg else Color.White,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // Quick Offset Stepper (In-dialog sync fine-tuning)
                 val currentOffset by MediaStateHolder.lyricsOffset.collectAsState()
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color.White.copy(alpha = 0.05f))
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = "Fine Sync Offset: ${if (currentOffset >= 0) "+$currentOffset" else "$currentOffset"} ms",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White.copy(alpha = 0.85f)
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Fine Sync Offset",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.85f)
+                        )
+                        Text(
+                            text = "${if (currentOffset >= 0) "+$currentOffset" else "$currentOffset"} ms",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (currentOffset == 0L) Color.White else theme.primaryColor
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         OutlinedButton(
                             onClick = { MediaStateHolder.adjustLyricsOffset(-500L) },
-                            modifier = Modifier.heightIn(min = 38.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                             border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.3f))
                         ) {
-                            Text("-0.5s", fontSize = 10.5.sp, color = Color.White, maxLines = 1, softWrap = false)
+                            Text("-0.5s", fontSize = 11.5.sp, color = Color.White, maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(
                             onClick = { MediaStateHolder.adjustLyricsOffset(500L) },
-                            modifier = Modifier.heightIn(min = 38.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                             border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.3f))
                         ) {
-                            Text("+0.5s", fontSize = 10.5.sp, color = Color.White, maxLines = 1, softWrap = false)
+                            Text("+0.5s", fontSize = 11.5.sp, color = Color.White, maxLines = 1, softWrap = false)
                         }
                         OutlinedButton(
                             onClick = { MediaStateHolder.resetLyricsOffset() },
-                            modifier = Modifier.heightIn(min = 38.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            border = BorderStroke(0.8.dp, theme.primaryColor.copy(alpha = 0.5f))
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            border = BorderStroke(0.8.dp, theme.primaryColor.copy(alpha = 0.55f))
                         ) {
-                            Text("Reset", fontSize = 10.5.sp, color = theme.primaryColor, maxLines = 1, softWrap = false)
+                            Text("Reset", fontSize = 11.5.sp, color = theme.primaryColor, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -304,7 +418,7 @@ fun ReSearchLyricsDialog(
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
-                            text = "Searching for alternate lyric versions...",
+                            text = "Searching for exact lyric versions...",
                             color = Color.White.copy(alpha = 0.7f),
                             fontSize = 12.sp
                         )
@@ -325,9 +439,13 @@ fun ReSearchLyricsDialog(
                             .weight(1f),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(candidates, key = { it.id }) { candidate ->
+                        itemsIndexed(
+                            items = candidates,
+                            key = { idx, cand -> "${idx}_${cand.id}_${cand.title.hashCode()}" }
+                        ) { _, candidate ->
                             CandidateLyricsCard(
                                 candidate = candidate,
+                                activeDurationSecs = activeDurationSecs,
                                 theme = theme,
                                 onSelect = {
                                     viewModel.applySelectedCandidate(candidate)
@@ -364,8 +482,8 @@ fun ReSearchLyricsDialog(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Try refining the search term with the song's primary title and main artist",
-                            color = Color.White.copy(alpha = 0.5f),
+                            text = "Try tapping a version chip above or adding remix / artist keywords",
+                            color = Color.White.copy(alpha = 0.55f),
                             fontSize = 11.sp
                         )
                         Spacer(modifier = Modifier.height(14.dp))
@@ -374,6 +492,7 @@ fun ReSearchLyricsDialog(
                                 val t = viewModel.currentTitle.value
                                 val a = viewModel.currentArtist.value
                                 queryText = "$t $a".trim()
+                                selectedVersionTag = ""
                                 if (queryText.isNotBlank()) {
                                     viewModel.searchLyricsCandidates(queryText)
                                 }
@@ -396,13 +515,14 @@ fun ReSearchLyricsDialog(
 @Composable
 private fun CandidateLyricsCard(
     candidate: LyricsCandidate,
+    activeDurationSecs: Long,
     theme: VisualThemePreset,
     onSelect: () -> Unit
 ) {
     Surface(
         onClick = onSelect,
         shape = RoundedCornerShape(14.dp),
-        color = Color(0xFF141724),
+        color = lerp(Color(0xFF141724), theme.backgroundColor, 0.35f),
         border = BorderStroke(1.dp, if (candidate.isSynced) theme.primaryColor.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.12f)),
         modifier = Modifier
             .fillMaxWidth()
@@ -440,12 +560,12 @@ private fun CandidateLyricsCard(
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .background(if (candidate.isSynced) Color(0x3300F2FE) else Color(0x22FFFFFF))
+                            .background(if (candidate.isSynced) theme.primaryColor.copy(alpha = 0.2f) else Color(0x22FFFFFF))
                             .padding(horizontal = 6.dp, vertical = 2.dp)
                     ) {
                         Text(
                             text = if (candidate.isSynced) "SYNCED" else "PLAIN",
-                            fontSize = 8.5.sp,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Black,
                             color = if (candidate.isSynced) theme.primaryColor else Color.LightGray
                         )
@@ -460,7 +580,7 @@ private fun CandidateLyricsCard(
                     ) {
                         Text(
                             text = "${candidate.lineCount} lines",
-                            fontSize = 8.5.sp,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = if (candidate.lineCount >= 15) Color(0xFF4AE3B5) else Color(0xFFFFB74D)
                         )
@@ -471,9 +591,28 @@ private fun CandidateLyricsCard(
                         val sec = candidate.durationSecs % 60
                         Text(
                             text = "%d:%02d".format(min, sec),
-                            fontSize = 9.sp,
-                            color = Color.White.copy(alpha = 0.5f)
+                            fontSize = 10.5.sp,
+                            color = Color.LightGray.copy(alpha = 0.78f)
                         )
+
+                        if (activeDurationSecs > 0) {
+                            val diffSecs = abs(candidate.durationSecs - activeDurationSecs)
+                            if (diffSecs <= 6L) {
+                                Text(
+                                    text = "Exact length",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF4AE3B5)
+                                )
+                            } else if (diffSecs >= 20L) {
+                                Text(
+                                    text = "Diff length",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFFFB74D)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -488,14 +627,14 @@ private fun CandidateLyricsCard(
                     containerColor = if (candidate.isSynced) theme.primaryColor else Color.White.copy(alpha = 0.2f),
                     contentColor = applyFg
                 ),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                modifier = Modifier.heightIn(min = 38.dp)
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Text(
                     text = "Apply",
                     color = applyFg,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     maxLines = 1
                 )
             }

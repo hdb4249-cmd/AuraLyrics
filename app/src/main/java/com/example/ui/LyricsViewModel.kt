@@ -16,33 +16,158 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class LyricsViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = LyricsDatabase.getDatabase(application)
     private val repository = Repository(database.lyricsDao())
+    private val settingsMutex = Mutex()
 
-    // UI Preferences from Room Database
+    // UI Preferences from Room Database — Eagerly shared so backgrounding never drops/resets active state
     val userSettings = repository.userSettingsFlow.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = UserSettingsEntity()
     )
 
-    // Lyrics Synchronization & Feature Preferences
-    private val sharedPrefs = application.getSharedPreferences("lyrics_premium_prefs", Context.MODE_PRIVATE)
+    // Lyrics Synchronization & Feature Preferences (lazily initialized off the main thread)
+    private val sharedPrefs by lazy {
+        application.getSharedPreferences("lyrics_premium_prefs", Context.MODE_PRIVATE)
+    }
+    private val accountRepository = com.example.firebase.AccountRepository(application)
 
-    val isPremiumActive = MutableStateFlow(true).asStateFlow()
+    val authUser: StateFlow<com.example.firebase.AuthUserInfo?> = accountRepository.observeAuthState()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = null
+        )
 
-    // Lyrics Catalog Preferences
-    private val _isPublicAsianEndpointsEnabled = MutableStateFlow(
-        sharedPrefs.getBoolean("provider_asian_endpoints_enabled", true)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val entitlementState: StateFlow<com.example.firebase.AccountEntitlementState> = authUser
+        .flatMapLatest { user ->
+            if (user == null) {
+                flowOf(com.example.firebase.AccountEntitlementState.SignedOut)
+            } else {
+                accountRepository.observeUserAccount(user.uid)
+                    .onStart { emit(com.example.firebase.AccountEntitlementState.Loading) }
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = com.example.firebase.AccountEntitlementState.SignedOut
+        )
+
+    private val _testPremiumOverride = MutableStateFlow(false)
+    val testPremiumOverride = _testPremiumOverride.asStateFlow()
+
+    val isCloudPremium: StateFlow<Boolean> = entitlementState
+        .map { (it as? com.example.firebase.AccountEntitlementState.Loaded)?.account?.premiumActive == true }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    val isPremiumActive: StateFlow<Boolean> = combine(isCloudPremium, testPremiumOverride) { cloudPro, testOverride ->
+        cloudPro || (BuildConfig.DEBUG && testOverride)
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = false
     )
+
+    private val _isAuthBusy = MutableStateFlow(false)
+    val isAuthBusy = _isAuthBusy.asStateFlow()
+
+    private val _authError = MutableStateFlow<String?>(null)
+    val authError = _authError.asStateFlow()
+
+    fun setTestPremiumOverride(enabled: Boolean) {
+        if (!BuildConfig.DEBUG) return
+        _testPremiumOverride.value = enabled
+        sharedPrefs.edit().putBoolean("qa_test_premium_override", enabled).apply()
+        MediaStateHolder.setPremiumActive(isCloudPremium.value || enabled)
+    }
+
+    fun clearAuthError() {
+        _authError.value = null
+    }
+
+    fun signInWithGoogle(activity: android.app.Activity) {
+        launchSignInFlow { com.example.auth.AuthCoordinator.signInWithGoogle(activity) }
+    }
+
+    fun signInWithMicrosoft(activity: android.app.Activity) {
+        launchSignInFlow { com.example.auth.AuthCoordinator.signInWithMicrosoft(activity) }
+    }
+
+    fun signInWithFacebook(activity: android.app.Activity) {
+        launchSignInFlow { com.example.auth.AuthCoordinator.signInWithFacebook(activity) }
+    }
+
+    private fun launchSignInFlow(
+        block: suspend () -> com.example.auth.AuthSignInOutcome
+    ) {
+        if (_isAuthBusy.value) return
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _authError.value = null
+            try {
+                when (val outcome = block()) {
+                    is com.example.auth.AuthSignInOutcome.Success -> {
+                        val syncResult = accountRepository.syncUserProfileOnSignIn(
+                            firebaseUser = outcome.user,
+                            preferredProviderId = outcome.provider.providerId
+                        )
+                        syncResult.onFailure { err ->
+                            _authError.value = err.message ?: "Signed in, but failed to sync cloud account."
+                        }
+                    }
+                    is com.example.auth.AuthSignInOutcome.Cancelled -> Unit
+                    is com.example.auth.AuthSignInOutcome.Error -> {
+                        _authError.value = outcome.message
+                    }
+                }
+            } finally {
+                _isAuthBusy.value = false
+            }
+        }
+    }
+
+    fun refreshCloudEntitlement() {
+        val uid = authUser.value?.uid ?: return
+        if (_isAuthBusy.value) return
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _authError.value = null
+            try {
+                val res = accountRepository.refreshUserAccount(uid)
+                res.onFailure { err ->
+                    _authError.value = err.message ?: "Could not refresh cloud status."
+                }
+            } finally {
+                _isAuthBusy.value = false
+            }
+        }
+    }
+
+    fun signOutAccount() {
+        viewModelScope.launch {
+            _isAuthBusy.value = true
+            _authError.value = null
+            try {
+                com.example.auth.AuthCoordinator.signOut(getApplication())
+            } finally {
+                _isAuthBusy.value = false
+            }
+        }
+    }
+
+    // Lyrics Catalog Preferences (hydrated asynchronously on IO)
+    private val _isPublicAsianEndpointsEnabled = MutableStateFlow(true)
     val isPublicAsianEndpointsEnabled = _isPublicAsianEndpointsEnabled.asStateFlow()
 
-    private val _isCommunityResolversEnabled = MutableStateFlow(
-        sharedPrefs.getBoolean("provider_community_resolvers_enabled", true)
-    )
+    private val _isCommunityResolversEnabled = MutableStateFlow(true)
     val isCommunityResolversEnabled = _isCommunityResolversEnabled.asStateFlow()
 
     fun togglePublicAsianEndpoints(enabled: Boolean) {
@@ -122,6 +247,14 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
         recognitionEngine.stopListening()
     }
 
+    fun clearRecognitionError() {
+        recognitionEngine.clearError()
+    }
+
+    fun consumeRecognitionSuccess() {
+        recognitionEngine.dismissSuccess()
+    }
+
     // Current Multi-Script Synced Lyrics list
     private val _multiScriptLyrics = MutableStateFlow<List<com.example.data.SyncedLyricLine>>(
         emptyList()
@@ -130,7 +263,48 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
     val recognizedCatalog = recognitionEngine.recognizedCatalog
 
     init {
-        com.example.service.SystemAodSyncManager.init(application)
+        com.example.service.SessionStateStorage.attachContext(application)
+        viewModelScope.launch(Dispatchers.IO) {
+            fun safeReadBoolPref(key: String, default: Boolean): Boolean {
+                return try {
+                    sharedPrefs.getBoolean(key, default)
+                } catch (_: ClassCastException) {
+                    try { sharedPrefs.edit().remove(key).apply() } catch (_: Throwable) {}
+                    default
+                } catch (_: Throwable) {
+                    default
+                }
+            }
+            if (BuildConfig.DEBUG) {
+                _testPremiumOverride.value = safeReadBoolPref("qa_test_premium_override", false)
+            }
+            val asianEnabled = safeReadBoolPref("provider_asian_endpoints_enabled", true)
+            val communityEnabled = safeReadBoolPref("provider_community_resolvers_enabled", true)
+            _isPublicAsianEndpointsEnabled.value = asianEnabled
+            _isCommunityResolversEnabled.value = communityEnabled
+            com.example.api.LrcLibClient.isPublicAsianEndpointsEnabled = asianEnabled
+            com.example.api.LrcLibClient.isCommunityResolversEnabled = communityEnabled
+            try {
+                com.example.service.SystemAodSyncManager.init(application)
+            } catch (_: Throwable) {}
+        }
+        viewModelScope.launch {
+            isPremiumActive.collect { active ->
+                MediaStateHolder.setPremiumActive(active)
+            }
+        }
+        viewModelScope.launch {
+            var hasRestoredInitialFlags = false
+            repository.userSettingsFlow.collect { latestSettings ->
+                com.example.service.SessionStateStorage.saveAodQuickSettings(application, latestSettings)
+                if (!hasRestoredInitialFlags) {
+                    hasRestoredInitialFlags = true
+                    MediaStateHolder.setWordByWordSync(latestSettings.isWordByWordSyncEnabled)
+                    MediaStateHolder.setShowTranslation(latestSettings.showTranslation)
+                    MediaStateHolder.setShowMeaning(latestSettings.showMeaning)
+                }
+            }
+        }
         viewModelScope.launch {
             recognitionEngine.state.collect { state ->
                 if (state is com.example.service.RecognitionState.Success) {
@@ -142,7 +316,7 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
-            MediaStateHolder.currentTitle.collect { title ->
+            MediaStateHolder.currentTitle.collect { _ ->
                 _lyricsCandidates.value = emptyList()
                 _isSearchingCandidates.value = false
             }
@@ -203,44 +377,57 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
         MediaStateHolder.syncToLine(targetTimeMs)
     }
 
+    fun alignToLine(targetTimeMs: Long) {
+        MediaStateHolder.alignToLineAndPlay(targetTimeMs)
+    }
+
+    fun nudgePlayback(deltaMs: Long) {
+        MediaStateHolder.nudgePlaybackProgress(deltaMs)
+    }
+
+    fun restartPlayback() {
+        MediaStateHolder.restartExternalPlayback()
+    }
+
     val showTranslation: StateFlow<Boolean> = repository.userSettingsFlow.map { it.showTranslation }.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = false
     )
 
-    fun toggleTranslation() {
-        val next = !userSettings.value.showTranslation
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(showTranslation = next))
+    private fun updateSettingsSafely(transform: (UserSettingsEntity) -> UserSettingsEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsMutex.withLock {
+                val current = try {
+                    repository.userSettingsFlow.first()
+                } catch (_: Throwable) {
+                    userSettings.value
+                }
+                val updated = transform(current)
+                repository.saveUserSettings(updated)
+                com.example.service.SessionStateStorage.saveAodQuickSettings(getApplication(), updated)
+            }
         }
+    }
+
+    fun toggleTranslation() {
+        val next = !MediaStateHolder.showTranslation.value
         MediaStateHolder.setShowTranslation(next)
+        updateSettingsSafely { it.copy(showTranslation = next) }
     }
 
     fun toggleMeaning() {
-        val next = !userSettings.value.showMeaning
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(showMeaning = next))
-        }
+        val next = !MediaStateHolder.showMeaning.value
         MediaStateHolder.setShowMeaning(next)
+        updateSettingsSafely { it.copy(showMeaning = next) }
     }
 
     fun toggleTranslationInAod() {
-        val next = !userSettings.value.showTranslationInAod
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(showTranslationInAod = next))
-        }
+        updateSettingsSafely { it.copy(showTranslationInAod = !it.showTranslationInAod) }
     }
 
     fun toggleMeaningInAod() {
-        val next = !userSettings.value.showMeaningInAod
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(showMeaningInAod = next))
-        }
+        updateSettingsSafely { it.copy(showMeaningInAod = !it.showMeaningInAod) }
     }
 
     val isWordByWordSync: StateFlow<Boolean> = MediaStateHolder.isWordByWordSync
@@ -248,24 +435,18 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleWordByWordSync() {
         val next = !MediaStateHolder.isWordByWordSync.value
         MediaStateHolder.setWordByWordSync(next)
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(isWordByWordSyncEnabled = next))
-        }
+        updateSettingsSafely { it.copy(isWordByWordSyncEnabled = next) }
     }
 
     fun setWordByWordSync(enabled: Boolean) {
         MediaStateHolder.setWordByWordSync(enabled)
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(isWordByWordSyncEnabled = enabled))
-        }
+        updateSettingsSafely { it.copy(isWordByWordSyncEnabled = enabled) }
     }
 
     // Offline Favorites setup
     val favoriteSongs = repository.allFavorites.stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
+        started = SharingStarted.Eagerly,
         initialValue = emptyList()
     )
 
@@ -274,7 +455,7 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
         Pair(artist, title)
     }.flatMapLatest { (artist, title) ->
         repository.isSongFavorite(artist, title)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     // Toggle current song in favorites
     fun toggleCurrentFavorite() {
@@ -294,24 +475,26 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Instantly simulate playing a favorite song locally with fully saved synced lyrics
+    // Instantly play a favorite song locally with fully saved synced lyrics (JSON or legacy pipe format)
     fun playFavoriteLocally(artist: String, title: String, rawTimedLyrics: String) {
         viewModelScope.launch {
-            val list = mutableListOf<TimedLine>()
-            rawTimedLyrics.lines().forEach { line ->
-                if (line.isBlank()) return@forEach
-                val parts = line.split("|", limit = 2)
-                if (parts.size == 2) {
-                    val timeMs = parts[0].toLongOrNull() ?: 0L
-                    val text = parts[1]
-                    list.add(TimedLine(timeMs, text))
-                }
+            val sorted = com.example.data.LyricsCodec.deserialize(rawTimedLyrics)
+            val lengthMs = if (sorted.isNotEmpty()) {
+                sorted.last().let { it.timeMs + it.durationMs.coerceAtLeast(5000L) }
+            } else {
+                180000L
             }
-            val sorted = list.sortedBy { it.timeMs }
-            val lengthMs = if (sorted.isNotEmpty()) sorted.last().timeMs + 5000L else 180000L
-            
-            MediaStateHolder.updatePlayback(title, artist, lengthMs)
-            MediaStateHolder.setLyricsList(sorted)
+
+            MediaStateHolder.updatePlayback(
+                title = title,
+                artist = artist,
+                lengthMs = lengthMs,
+                sourceLabel = "Saved Favorite",
+                preloadedLyrics = sorted
+            )
+            if (sorted.isNotEmpty()) {
+                _multiScriptLyrics.value = sorted.map { com.example.data.SyncedLyricLine.fromTimedLine(it) }
+            }
         }
     }
 
@@ -334,8 +517,7 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 // 1. Check if song matches our rich multi-script recognized catalog first
                 val catalogMatch = recognizedCatalog.firstOrNull {
-                    it.title.equals(targetTitle, ignoreCase = true) ||
-                    (it.title.lowercase().contains(targetTitle.lowercase()) && targetTitle.length > 3)
+                    MediaStateHolder.matchesBuiltInCatalog(it.title, it.artist, targetTitle, targetArtist)
                 }
                 if (catalogMatch != null) {
                     if (MediaStateHolder.currentTitle.value.trim().equals(targetTitle, ignoreCase = true)) {
@@ -390,22 +572,34 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
         MediaStateHolder.updatePlayback(title, artist, lengthMs)
     }
 
+    private var candidateSearchJob: Job? = null
+
     // Re-search lyrics & retrieve candidates to fix short, missing, or out-of-sync lyrics
     fun searchLyricsCandidates(query: String) {
         val trimmed = query.trim()
         _candidateSearchQuery.value = trimmed
         if (trimmed.isEmpty()) return
-        viewModelScope.launch {
+        val prefDurSecs = duration.value.takeIf { it > 0L }?.div(1000L)
+        candidateSearchJob?.cancel()
+        val thisJob = viewModelScope.launch {
             _isSearchingCandidates.value = true
             try {
-                val results = com.example.api.LrcLibClient.searchLyricsCandidates(trimmed)
+                val results = com.example.api.LrcLibClient.searchLyricsCandidates(
+                    query = trimmed,
+                    preferredDurationSecs = prefDurSecs
+                )
                 _lyricsCandidates.value = results
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 _lyricsCandidates.value = emptyList()
             } finally {
-                _isSearchingCandidates.value = false
+                if (candidateSearchJob === coroutineContext[Job]) {
+                    _isSearchingCandidates.value = false
+                }
             }
         }
+        candidateSearchJob = thisJob
     }
 
     fun reSearchCurrentTrack(customQuery: String? = null) {
@@ -424,223 +618,105 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
     fun applySelectedCandidate(candidate: com.example.api.LyricsCandidate) {
         if (candidate.lyrics.isNotEmpty()) {
             val syncedMulti = candidate.lyrics.map { com.example.data.SyncedLyricLine.fromTimedLine(it) }
+            val mappedLines = syncedMulti.map { it.toTimedLine(useNativeScriptLyrics.value) }
+            val lastLineEndMs = mappedLines.lastOrNull()?.let { it.timeMs + it.durationMs.coerceAtLeast(4000L) } ?: 0L
+            val targetDurationMs = maxOf(candidate.durationSecs * 1000L, lastLineEndMs + 8000L, 180000L)
+            val currentT = currentTitle.value.trim()
+            val shouldLoadAsNewExternalTrack = currentT.isBlank() ||
+                (MediaStateHolder.isExternalStandaloneMode() && !candidate.title.trim().equals(currentT, ignoreCase = true))
+
+            if (shouldLoadAsNewExternalTrack && candidate.title.isNotBlank()) {
+                MediaStateHolder.updateFromNotification(
+                    title = candidate.title.trim(),
+                    artist = candidate.artist.trim(),
+                    album = candidate.album.trim(),
+                    position = 0L,
+                    isPlaying = true,
+                    receivedDuration = targetDurationMs,
+                    sourceApp = "Manual Search",
+                    sourcePackage = ""
+                )
+            }
             _multiScriptLyrics.value = syncedMulti
-            MediaStateHolder.setLyricsList(
-                syncedMulti.map { it.toTimedLine(useNativeScriptLyrics.value) }
-            )
-            // Update title/artist if candidate metadata is richer
-            if (candidate.title.isNotBlank() && currentTitle.value.isBlank()) {
-                MediaStateHolder.updatePlayback(candidate.title, candidate.artist, candidate.durationSecs * 1000L)
+            MediaStateHolder.applyCandidateLyrics(mappedLines)
+            if (MediaStateHolder.isExternalStandaloneMode()) {
+                MediaStateHolder.setPlaying(true)
             }
         }
     }
 
-    // Update settings in Room database
-    fun updateTheme(themeName: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(selectedTheme = themeName, isDynamicTheme = false))
-        }
-    }
+    // Update settings in Room database cleanly via Mutex lock
+    fun updateTheme(themeName: String) = updateSettingsSafely { it.copy(selectedTheme = themeName, isDynamicTheme = false) }
 
-    fun toggleDynamicTheme(enabled: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(isDynamicTheme = enabled))
-        }
-    }
+    fun toggleDynamicTheme(enabled: Boolean) = updateSettingsSafely { it.copy(isDynamicTheme = enabled) }
 
-    fun toggleHapticEngine(enabled: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(isHapticEngineEnabled = enabled))
-        }
-    }
+    fun toggleHapticEngine(enabled: Boolean) = updateSettingsSafely { it.copy(isHapticEngineEnabled = enabled) }
 
-    fun updateFont(fontName: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(selectedFont = fontName))
-        }
-    }
+    fun updateFont(fontName: String) = updateSettingsSafely { it.copy(selectedFont = fontName) }
 
-    fun updateScreenSaver(saverName: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(screenSaver = saverName))
-        }
-    }
+    fun updateScreenSaver(saverName: String) = updateSettingsSafely { it.copy(screenSaver = saverName) }
 
-    fun updateLyricsLayout(layout: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(lyricsLayout = layout))
-        }
-    }
+    fun updateLyricsLayout(layout: String) = updateSettingsSafely { it.copy(lyricsLayout = layout) }
 
-    fun updateDisplayStyle(style: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(displayStyle = style))
-        }
-    }
+    fun updateDisplayStyle(style: String) = updateSettingsSafely { it.copy(displayStyle = style) }
 
-    fun updateOverlayOpacity(opacity: Float) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(overlayOpacity = opacity))
-        }
-    }
+    fun updateOverlayOpacity(opacity: Float) = updateSettingsSafely { it.copy(overlayOpacity = opacity) }
 
-    fun updateAodStyle(style: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodStyle = style))
-        }
-    }
+    fun updateAodStyle(style: String) = updateSettingsSafely { it.copy(aodStyle = style) }
 
-    fun updateTouchLocked(locked: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(isTouchLocked = locked))
-        }
-    }
+    fun updateTouchLocked(locked: Boolean) = updateSettingsSafely { it.copy(isTouchLocked = locked) }
 
-    fun updateGhostLockEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(isGhostLockEnabled = enabled))
-        }
-    }
+    fun updateGhostLockEnabled(enabled: Boolean) = updateSettingsSafely { it.copy(isGhostLockEnabled = enabled) }
 
     fun updateOverlayHexColor(hex: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            val formatted = if (!hex.startsWith("#") && hex.isNotBlank()) "#$hex" else hex
-            repository.saveUserSettings(current.copy(overlayHexColor = formatted))
-        }
+        val formatted = if (!hex.startsWith("#") && hex.isNotBlank()) "#$hex" else hex
+        updateSettingsSafely { it.copy(overlayHexColor = formatted) }
     }
 
-    fun updateLyricsFontSize(size: Float) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(lyricsFontSize = size))
-        }
+    fun updateLyricsFontSize(size: Float) = updateSettingsSafely { it.copy(lyricsFontSize = size) }
+
+    fun updateLyricsFontWeight(weight: String) = updateSettingsSafely { it.copy(lyricsFontWeight = weight) }
+
+    fun updateOverlayFontSize(size: Float) = updateSettingsSafely { it.copy(overlayFontSize = size) }
+
+    fun updateOverlayFontWeight(weight: String) = updateSettingsSafely { it.copy(overlayFontWeight = weight) }
+
+    fun updateOverlayColorPalette(palette: String) = updateSettingsSafely { it.copy(overlayColorPalette = palette) }
+
+    fun updateOverlayBackgroundStyle(style: String) = updateSettingsSafely { it.copy(overlayBackgroundStyle = style) }
+
+    fun updateOverlayShowShadow(show: Boolean) = updateSettingsSafely { it.copy(overlayShowShadow = show) }
+
+    fun toggleKeepScreenAwakeOnLyrics(enabled: Boolean) = updateSettingsSafely { it.copy(keepScreenAwakeOnLyrics = enabled) }
+
+    fun resetOverlayToDefaults() = updateSettingsSafely {
+        it.copy(
+            overlayFontSize = 22f,
+            overlayFontWeight = "Bold",
+            overlayColorPalette = "Dynamic Neon",
+            overlayBackgroundStyle = "Frosted Glass",
+            overlayOpacity = 0.75f,
+            overlayShowShadow = true
+        )
     }
 
-    fun updateLyricsFontWeight(weight: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(lyricsFontWeight = weight))
-        }
-    }
+    fun updateLyricsDisplayStyle(style: String) = updateSettingsSafely { it.copy(lyricsDisplayStyle = style, displayStyle = style) }
 
-    fun updateOverlayFontSize(size: Float) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(overlayFontSize = size))
-        }
-    }
+    fun updateFloatingAlignment(alignment: String) = updateSettingsSafely { it.copy(floatingAlignment = alignment) }
 
-    fun updateOverlayFontWeight(weight: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(overlayFontWeight = weight))
-        }
-    }
+    fun updateFloatingLineMode(lineMode: String) = updateSettingsSafely { it.copy(floatingLineMode = lineMode) }
 
-    fun updateOverlayColorPalette(palette: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(overlayColorPalette = palette))
-        }
-    }
+    fun updateAodLyricsAlignment(alignment: String) = updateSettingsSafely { it.copy(aodLyricsAlignment = alignment) }
 
-    fun updateOverlayBackgroundStyle(style: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(overlayBackgroundStyle = style))
-        }
-    }
+    fun updateAodLyricsLineMode(lineMode: String) = updateSettingsSafely { it.copy(aodLyricsLineMode = lineMode) }
 
-    fun updateOverlayShowShadow(show: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(overlayShowShadow = show))
-        }
-    }
+    fun updateAodBackgroundEffect(effect: String) = updateSettingsSafely { it.copy(aodBackgroundEffect = effect) }
 
-    fun toggleKeepScreenAwakeOnLyrics(enabled: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(keepScreenAwakeOnLyrics = enabled))
-        }
-    }
+    fun updateAodEffectsEnabled(enabled: Boolean) = updateSettingsSafely { it.copy(aodEffectsEnabled = enabled) }
 
-    fun resetOverlayToDefaults() {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(
-                current.copy(
-                    overlayFontSize = 22f,
-                    overlayFontWeight = "Bold",
-                    overlayColorPalette = "Dynamic Neon",
-                    overlayBackgroundStyle = "Frosted Glass",
-                    overlayOpacity = 0.75f,
-                    overlayShowShadow = true
-                )
-            )
-        }
-    }
+    fun updateAodOledPowerSaver(enabled: Boolean) = updateSettingsSafely { it.copy(aodOledPowerSaver = enabled) }
 
-    fun updateLyricsDisplayStyle(style: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(lyricsDisplayStyle = style, displayStyle = style))
-        }
-    }
-
-    fun updateFloatingAlignment(alignment: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(floatingAlignment = alignment))
-        }
-    }
-
-    fun updateFloatingLineMode(lineMode: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(floatingLineMode = lineMode))
-        }
-    }
-
-    fun updateAodLyricsAlignment(alignment: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodLyricsAlignment = alignment))
-        }
-    }
-
-    fun updateAodLyricsLineMode(lineMode: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodLyricsLineMode = lineMode))
-        }
-    }
-
-    fun updateAodBackgroundEffect(effect: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodBackgroundEffect = effect))
-        }
-    }
-
-    fun updatePanelBackgroundEffect(effect: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(panelBackgroundEffect = effect))
-        }
-    }
+    fun updatePanelBackgroundEffect(effect: String) = updateSettingsSafely { it.copy(panelBackgroundEffect = effect) }
 
     fun setLyricsDisplayStyle(style: String) = updateLyricsDisplayStyle(style)
     fun setFloatingAlignment(alignment: String) = updateFloatingAlignment(alignment)
@@ -654,48 +730,21 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
     val deviceAodCapability = com.example.service.SystemAodSyncManager.deviceAodCapabilityFlow
     val isBatterySaverActive = com.example.service.SystemAodSyncManager.batterySaverActiveFlow
     val ambientLux = com.example.service.SystemAodSyncManager.currentAmbientLuxFlow
+    val isDeviceStationary = com.example.service.SystemAodSyncManager.isDeviceStationaryFlow
+    val hasMotionSensor = com.example.service.SystemAodSyncManager.hasMotionSensorFlow
 
-    fun updateAodBrightnessMode(mode: String) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodBrightnessMode = mode))
-        }
-    }
+    fun updateAodBrightnessMode(mode: String) = updateSettingsSafely { it.copy(aodBrightnessMode = mode) }
 
-    fun updateAodManualBrightness(brightness: Float) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodManualBrightness = brightness.coerceIn(0.01f, 1.0f)))
-        }
-    }
+    fun updateAodManualBrightness(brightness: Float) =
+        updateSettingsSafely { it.copy(aodManualBrightness = brightness.coerceIn(0.01f, 1.0f)) }
 
-    fun updateAodRespectBatterySaver(respect: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodRespectBatterySaver = respect))
-        }
-    }
+    fun updateAodRespectBatterySaver(respect: Boolean) = updateSettingsSafely { it.copy(aodRespectBatterySaver = respect) }
 
-    fun updateAodRespectSystemAod(respect: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodRespectSystemAod = respect))
-        }
-    }
+    fun updateAodRespectSystemAod(respect: Boolean) = updateSettingsSafely { it.copy(aodRespectSystemAod = respect) }
 
-    fun updateAodForceWhenNoSystemAod(force: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(aodForceWhenNoSystemAod = force))
-        }
-    }
+    fun updateAodForceWhenNoSystemAod(force: Boolean) = updateSettingsSafely { it.copy(aodForceWhenNoSystemAod = force) }
 
-    fun updateAllCapsLyrics(enabled: Boolean) {
-        viewModelScope.launch {
-            val current = userSettings.value
-            repository.saveUserSettings(current.copy(isAllCapsLyrics = enabled))
-        }
-    }
+    fun updateAllCapsLyrics(enabled: Boolean) = updateSettingsSafely { it.copy(isAllCapsLyrics = enabled) }
 
     fun clearCachedHistory() {
         viewModelScope.launch {
@@ -703,5 +752,10 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
             // Force reload current
             fetchLyrics(currentArtist.value, currentTitle.value)
         }
+    }
+
+    override fun onCleared() {
+        recognitionEngine.release()
+        super.onCleared()
     }
 }

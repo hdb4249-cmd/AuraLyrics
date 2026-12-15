@@ -26,7 +26,9 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -83,9 +85,16 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private fun android.graphics.Bitmap?.toSafeImageBitmap(): androidx.compose.ui.graphics.ImageBitmap? {
-    if (this == null || this.isRecycled) return null
+    if (this == null || this.isRecycled || this.width <= 0 || this.height <= 0) return null
     return try {
-        this.asImageBitmap()
+        val safeSrc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            this.config == android.graphics.Bitmap.Config.HARDWARE
+        ) {
+            this.copy(android.graphics.Bitmap.Config.ARGB_8888, false) ?: return null
+        } else {
+            this
+        }
+        safeSrc.asImageBitmap()
     } catch (_: Throwable) {
         null
     }
@@ -105,8 +114,13 @@ class FloatingOverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var composeView: ComposeView
     private lateinit var params: WindowManager.LayoutParams
+    private var lockCornerView: ComposeView? = null
+    private var lockCornerParams: WindowManager.LayoutParams? = null
     private var isLocked = false
     private val isLockedFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
+    private val isMinimizedFlow = kotlinx.coroutines.flow.MutableStateFlow(true)
+    private val isCornerLockVisibleFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
+    private var cornerLockAutoHideJob: Job? = null
     private val collapseToBubbleTrigger = kotlinx.coroutines.flow.MutableStateFlow(0L)
     private val serviceExceptionHandler = CoroutineExceptionHandler { _, _ -> }
     private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob() + serviceExceptionHandler)
@@ -130,6 +144,11 @@ class FloatingOverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !android.provider.Settings.canDrawOverlays(this)) {
+            MediaStateHolder.setSystemOverlayRunning(false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         MediaStateHolder.setSystemOverlayRunning(true)
         if (::composeView.isInitialized && !composeView.isAttachedToWindow) {
             try {
@@ -242,11 +261,19 @@ class FloatingOverlayService : Service() {
             y = initialBubbleY
         }
 
-        try {
+        val addedToWindow = try {
             if (!composeView.isAttachedToWindow) {
                 windowManager.addView(composeView, params)
             }
-        } catch (_: Exception) {}
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (!addedToWindow) {
+            MediaStateHolder.setSystemOverlayRunning(false)
+            stopSelf()
+            return
+        }
         lifecycleOwner.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycleOwner.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
 
@@ -352,10 +379,16 @@ class FloatingOverlayService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Floating Lyrics: $title")
             .setContentText(artist)
-            .setSubText(if (isLocked) "Touch-Locked" else "Interactive")
+            .setSubText(
+                when {
+                    isLocked -> "Touch-Locked"
+                    isMinimizedFlow.value -> "Bubble Mode"
+                    else -> "Interactive"
+                }
+            )
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openAppPendingIntent)
             .setOngoing(true)
@@ -366,11 +399,14 @@ class FloatingOverlayService : Service() {
                 if (isPlaying) "Pause" else "Play",
                 playPausePendingIntent
             )
-            .addAction(
+        if (!isMinimizedFlow.value || isLocked) {
+            builder.addAction(
                 if (isLocked) android.R.drawable.ic_partial_secure else android.R.drawable.ic_lock_lock,
                 if (isLocked) "Unlock Input" else "Lock Touch",
                 lockPendingIntent
             )
+        }
+        return builder
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 "Stop Overlay",
@@ -382,11 +418,19 @@ class FloatingOverlayService : Service() {
     private fun lockOverlay() {
         val newLocked = !isLockedFlow.value
         if (newLocked) {
+            if (isMinimizedFlow.value) {
+                Toast.makeText(this, "Tap the floating bubble to expand before locking touch", Toast.LENGTH_SHORT).show()
+                return
+            }
             isLocked = true
             isLockedFlow.value = true
-            params.flags = (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()) or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            // True OS-level touch pass-through: touches over the transparent lyrics go straight to apps/tabs behind
+            params.flags = params.flags or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
             safeUpdateViewLayout()
-            Toast.makeText(this, "Panel Locked: Double-tap panel to unlock", Toast.LENGTH_SHORT).show()
+            attachLockCornerAnchor()
+            flashCornerLockBriefly(durationMs = 1500L)
         } else {
             unlockOverlay()
         }
@@ -396,10 +440,164 @@ class FloatingOverlayService : Service() {
     private fun unlockOverlay() {
         isLocked = false
         isLockedFlow.value = false
-        params.flags = (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()) or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        cornerLockAutoHideJob?.cancel()
+        cornerLockAutoHideJob = null
+        isCornerLockVisibleFlow.value = false
+        detachLockCornerAnchor()
+        params.flags = (params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()) or
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         safeUpdateViewLayout()
         Toast.makeText(this, "Panel Unlocked", Toast.LENGTH_SHORT).show()
         updateForegroundNotification()
+    }
+
+    private fun flashCornerLockBriefly(durationMs: Long) {
+        cornerLockAutoHideJob?.cancel()
+        isCornerLockVisibleFlow.value = true
+        cornerLockAutoHideJob = serviceScope.launch {
+            kotlinx.coroutines.delay(durationMs)
+            if (isLockedFlow.value) {
+                isCornerLockVisibleFlow.value = false
+            }
+        }
+    }
+
+    private fun attachLockCornerAnchor() {
+        if (!::windowManager.isInitialized || !::params.isInitialized) return
+        val owner = lifecycleOwnerInstance ?: return
+        val density = resources.displayMetrics.density
+        val anchorSizePx = (48 * density).toInt()
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val cornerLp = WindowManager.LayoutParams(
+            anchorSizePx,
+            anchorSizePx,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = params.x
+            y = params.y
+        }
+        lockCornerParams = cornerLp
+
+        val existing = lockCornerView
+        if (existing != null) {
+            try {
+                if (existing.isAttachedToWindow) {
+                    windowManager.updateViewLayout(existing, cornerLp)
+                } else {
+                    windowManager.addView(existing, cornerLp)
+                }
+            } catch (_: Exception) {}
+            return
+        }
+
+        val cornerCompose = ComposeView(this).apply {
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+            setContent {
+                val isVisible by isCornerLockVisibleFlow.collectAsState()
+                val dynamicColorVal by MediaStateHolder.extractedColor.collectAsState()
+                val accentColor = Color(dynamicColorVal)
+                val iconAlpha by animateFloatAsState(
+                    targetValue = if (isVisible) 1f else 0f,
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                    label = "corner_lock_alpha"
+                )
+
+                var tapCount by remember { mutableStateOf(0) }
+                var lastTapMs by remember { mutableStateOf(0L) }
+
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .pointerInput(isVisible) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val downPos = down.position
+                                val downId = down.id
+                                var maxTravelSq = 0f
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == downId }
+                                    if (change == null || !change.pressed) break
+                                    val dx = change.position.x - downPos.x
+                                    val dy = change.position.y - downPos.y
+                                    maxTravelSq = kotlin.math.max(maxTravelSq, dx * dx + dy * dy)
+                                }
+                                val slop = viewConfiguration.touchSlop * 2.5f
+                                if (maxTravelSq <= slop * slop) {
+                                    val now = SystemClock.uptimeMillis()
+                                    if (isVisible) {
+                                        // Clicking the visible left-corner lock unlocks the panel
+                                        tapCount = 0
+                                        lastTapMs = 0L
+                                        unlockOverlay()
+                                    } else {
+                                        // Invisible lock wakes up after 2 quick taps (double-tap) in the left corner
+                                        if (now - lastTapMs <= 1000L) {
+                                            tapCount += 1
+                                        } else {
+                                            tapCount = 1
+                                        }
+                                        lastTapMs = now
+                                        if (tapCount >= 2) {
+                                            tapCount = 0
+                                            lastTapMs = 0L
+                                            flashCornerLockBriefly(durationMs = 4500L)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .testTag("floating_corner_lock_anchor"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (iconAlpha > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .graphicsLayer(alpha = iconAlpha)
+                                .clip(CircleShape)
+                                .background(Color(0xDD0B0C14))
+                                .border(1.5.dp, accentColor.copy(alpha = 0.9f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "Tap to unlock floating lyrics panel",
+                                tint = accentColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        lockCornerView = cornerCompose
+        try {
+            windowManager.addView(cornerCompose, cornerLp)
+        } catch (_: Exception) {}
+    }
+
+    private fun detachLockCornerAnchor() {
+        val view = lockCornerView ?: return
+        lockCornerView = null
+        lockCornerParams = null
+        try {
+            if (::windowManager.isInitialized && view.isAttachedToWindow) {
+                windowManager.removeView(view)
+            }
+        } catch (_: Exception) {}
     }
 
     private fun removeLockNotification() {
@@ -408,9 +606,14 @@ class FloatingOverlayService : Service() {
     }
 
     fun updateOverlayDimensions(minimized: Boolean, widthDp: Float, isSettingsOpen: Boolean) {
+        val changedMinimized = isMinimizedFlow.value != minimized
+        isMinimizedFlow.value = minimized
         val density = resources.displayMetrics.density
         val screenWidth = resources.displayMetrics.widthPixels
         if (minimized) {
+            if (isLockedFlow.value) {
+                unlockOverlay()
+            }
             params.width = (68 * density).toInt()
             params.height = (68 * density).toInt()
         } else {
@@ -422,11 +625,39 @@ class FloatingOverlayService : Service() {
             params.x = params.x.coerceIn(0, maxX)
         }
         safeUpdateViewLayout()
+        if (changedMinimized) {
+            updateForegroundNotification()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!::windowManager.isInitialized || !::params.isInitialized) return
+        val density = resources.displayMetrics.density
+        val screenWidth = resources.displayMetrics.widthPixels
+        val screenHeight = resources.displayMetrics.heightPixels
+        val overlayW = if (params.width > 0) params.width else (68 * density).toInt()
+        params.x = params.x.coerceIn(0, (screenWidth - overlayW).coerceAtLeast(0))
+        params.y = params.y.coerceIn((16 * density).toInt(), (screenHeight - (96 * density).toInt()).coerceAtLeast((16 * density).toInt()))
+        safeUpdateViewLayout()
+
+        val cornerView = lockCornerView
+        val cornerLp = lockCornerParams
+        if (isLockedFlow.value && cornerView != null && cornerLp != null && cornerView.isAttachedToWindow) {
+            cornerLp.x = params.x.coerceAtLeast(0)
+            cornerLp.y = params.y.coerceAtLeast(0)
+            try {
+                windowManager.updateViewLayout(cornerView, cornerLp)
+            } catch (_: Exception) {}
+        }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         MediaStateHolder.setSystemOverlayRunning(false)
+        cornerLockAutoHideJob?.cancel()
+        cornerLockAutoHideJob = null
+        detachLockCornerAnchor()
         serviceScope.coroutineContext[Job]?.cancel()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -465,7 +696,8 @@ class FloatingOverlayService : Service() {
     ) {
         val context = androidx.compose.ui.platform.LocalContext.current
         val dao = remember { LyricsDatabase.getDatabase(context).lyricsDao() }
-        val userSettingsState by dao.getUserSettings().collectAsState(initial = null)
+        val rawUserSettingsState by dao.getUserSettings().collectAsState(initial = null)
+        val userSettingsState = remember(rawUserSettingsState) { rawUserSettingsState?.sanitized() }
         val scope = rememberCoroutineScope()
         val auraColors by MediaStateHolder.auraColors.collectAsState()
 
@@ -496,7 +728,17 @@ class FloatingOverlayService : Service() {
         val floatingLineMode = userSettingsState?.floatingLineMode ?: "MultiLine"
         val floatingDisplayStyle = userSettingsState?.lyricsDisplayStyle ?: "Spotlight"
         val selectedFontStr = userSettingsState?.selectedFont ?: "Outfit Geometric"
-        val isGhostLockEnabled = userSettingsState?.isGhostLockEnabled ?: true
+        val isPremiumMediaState by MediaStateHolder.isPremiumActive.collectAsState()
+        val isQaTestOverride = com.example.BuildConfig.DEBUG && remember {
+            try {
+                context.getSharedPreferences("lyrics_premium_prefs", Context.MODE_PRIVATE)
+                    .getBoolean("qa_test_premium_override", false)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        val isServicePremium = isPremiumMediaState || isQaTestOverride
+        val isGhostLockEnabled = (userSettingsState?.isGhostLockEnabled ?: true) && isServicePremium
         val overlayHexColor = userSettingsState?.overlayHexColor ?: "#00F2FE"
 
         val hAlignment = when (floatingAlignment) {
@@ -510,14 +752,22 @@ class FloatingOverlayService : Service() {
             else -> TextAlign.Center
         }
 
+        val effectiveOverlayPalette = if (
+            isServicePremium || com.example.firebase.PremiumCatalog.isOverlayPaletteFree(overlayPaletteStr)
+        ) {
+            overlayPaletteStr
+        } else {
+            "Diamond White"
+        }
+
         // Resolve colors, font weight, and shadow from user customization
         val resolvedFontWeight = com.example.ui.theme.OverlayThemeConfig.resolveFontWeight(overlayFontWeightStr)
         val (rawActiveColor, paletteInactiveColor) = com.example.ui.theme.OverlayThemeConfig.resolvePaletteColors(
-            overlayPaletteStr,
+            effectiveOverlayPalette,
             dynamicColor,
             overlayHexColor
         )
-        val paletteActiveColor = if (overlayPaletteStr == "Custom Hex") {
+        val paletteActiveColor = if (effectiveOverlayPalette == "Custom Hex") {
             com.example.ui.theme.OverlayThemeConfig.parseHexColor(overlayHexColor, rawActiveColor)
         } else {
             rawActiveColor
@@ -531,9 +781,10 @@ class FloatingOverlayService : Service() {
         var offsetY by remember { mutableStateOf(params.y.toFloat()) }
 
         // Apply dynamic width and position changes when toggling between Bubble and Resizable Popup Window
-        LaunchedEffect(isMinimized, customWidthDp, isSettingsOpen) {
+        LaunchedEffect(isMinimized, customWidthDp, customLyricsHeightDp, isSettingsOpen) {
             val density = resources.displayMetrics.density
             val screenWidth = resources.displayMetrics.widthPixels
+            val screenHeight = resources.displayMetrics.heightPixels
             if (isMinimized) {
                 params.x = savedBubbleX.roundToInt().coerceIn(0, (screenWidth - (68 * density).toInt()).coerceAtLeast(0))
                 params.y = savedBubbleY.roundToInt()
@@ -546,7 +797,9 @@ class FloatingOverlayService : Service() {
                     params.x = centeredX
                     offsetX = centeredX.toFloat()
                 }
-                params.y = params.y.coerceIn((48 * density).toInt(), (resources.displayMetrics.heightPixels - (260 * density).toInt()).coerceAtLeast(0))
+                val estimatedCardHeightDp = (customLyricsHeightDp + (if (isSettingsOpen) 340f else 120f)).coerceAtLeast(220f)
+                val maxY = (screenHeight - (estimatedCardHeightDp * density).toInt()).coerceAtLeast((24 * density).toInt())
+                params.y = params.y.coerceIn((24 * density).toInt(), maxY)
                 offsetY = params.y.toFloat()
             }
             updateOverlayDimensions(isMinimized, customWidthDp, isSettingsOpen)
@@ -611,6 +864,7 @@ class FloatingOverlayService : Service() {
             val durationVal = MediaStateHolder.duration.collectAsState().value
             val progressFraction = if (durationVal > 0) progress.toFloat() / durationVal else 0f
             val artBitmapVal by MediaStateHolder.albumArtBitmap.collectAsState()
+            val artUrlVal by MediaStateHolder.albumArtUrl.collectAsState()
 
             val screenWidthPx = resources.displayMetrics.widthPixels.toFloat()
             val screenHeightPx = resources.displayMetrics.heightPixels.toFloat()
@@ -699,6 +953,10 @@ class FloatingOverlayService : Service() {
                         }
                 )
 
+                val safeBmp = remember(artBitmapVal) { artBitmapVal.toSafeImageBitmap() }
+                var bubbleArtFailed by remember(artUrlVal) { mutableStateOf(false) }
+                val hasValidHttpArtUrl = artUrlVal.startsWith("http://", ignoreCase = true) ||
+                    artUrlVal.startsWith("https://", ignoreCase = true)
                 if (isInBottomCenterDismissZone) {
                     Icon(
                         imageVector = Icons.Default.Close,
@@ -706,8 +964,7 @@ class FloatingOverlayService : Service() {
                         tint = Color.White,
                         modifier = Modifier.size(28.dp)
                     )
-                } else if (artBitmapVal.toSafeImageBitmap() != null) {
-                    val safeBmp = artBitmapVal.toSafeImageBitmap()!!
+                } else if (safeBmp != null) {
                     androidx.compose.foundation.Image(
                         bitmap = safeBmp,
                         contentDescription = "Album Art",
@@ -715,6 +972,31 @@ class FloatingOverlayService : Service() {
                             .size(48.dp)
                             .clip(CircleShape),
                         contentScale = androidx.compose.ui.layout.ContentScale.Crop
+                    )
+                } else if (hasValidHttpArtUrl && !bubbleArtFailed) {
+                    val bubbleArtRequest = remember(artUrlVal) {
+                        coil.request.ImageRequest.Builder(context)
+                            .data(artUrlVal)
+                            .allowHardware(false)
+                            .build()
+                    }
+                    coil.compose.AsyncImage(
+                        model = bubbleArtRequest,
+                        contentDescription = "Album Art",
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape),
+                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                        onSuccess = { successState ->
+                            val drawable = successState.result.drawable
+                            if (drawable is android.graphics.drawable.BitmapDrawable) {
+                                MediaStateHolder.processAlbumArtBitmap(drawable.bitmap)
+                            }
+                        },
+                        onError = {
+                            bubbleArtFailed = true
+                            MediaStateHolder.refreshTrackCoverArtIfFailed(artUrlVal)
+                        }
                     )
                 } else {
                     Column(
@@ -757,33 +1039,10 @@ class FloatingOverlayService : Service() {
                 }
             }
 
-            var showControlsWhenLocked by remember { mutableStateOf(false) }
-            val isLockedPanelInvisible = isLocked && !showControlsWhenLocked
-            var showLockHintHUD by remember { mutableStateOf(false) }
-
-            LaunchedEffect(isLocked) {
-                if (isLocked) {
-                    showControlsWhenLocked = false
-                    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    val count = prefs.getInt(KEY_LOCK_HINT_COUNT, 0)
-                    if (count <= MAX_LOCK_HINTS) {
-                        showLockHintHUD = true
-                        kotlinx.coroutines.delay(3500)
-                        showLockHintHUD = false
-                    }
-                } else {
-                    showLockHintHUD = false
-                    showControlsWhenLocked = false
-                }
-            }
-
-            val effectiveActiveColor = remember(overlayPaletteStr, paletteActiveColor, overlayHexColor) {
-                if (overlayPaletteStr == "Custom Hex") {
-                    com.example.ui.theme.OverlayThemeConfig.parseHexColor(overlayHexColor, paletteActiveColor)
-                } else {
-                    paletteActiveColor
-                }
-            }
+            // When locked, the floating panel is ALWAYS 100% transparent with exact unchanged lyric colors,
+            // and FLAG_NOT_TOUCHABLE routes all touches directly through to apps/tabs behind it.
+            val isLockedPanelInvisible = isLocked
+            val effectiveActiveColor = paletteActiveColor
 
             val cardBorder = remember(overlayBgStyle, effectiveActiveColor, dynamicOverlayGradient, isLockedPanelInvisible) {
                 if (isLockedPanelInvisible) {
@@ -827,39 +1086,42 @@ class FloatingOverlayService : Service() {
             val showMeaningState by MediaStateHolder.showMeaning.collectAsState()
             val showTranslationState by MediaStateHolder.showTranslation.collectAsState()
             val isWordSyncEnabled by MediaStateHolder.isWordByWordSync.collectAsState()
+            val hasOverlaySongWordSync = remember(lyrics) { lyrics.any { it.words.isNotEmpty() } }
+            val isOverlayWordSyncUnavailable = lyrics.isNotEmpty() && !hasOverlaySongWordSync
+            val effectiveWordSync = isWordSyncEnabled && isServicePremium && hasOverlaySongWordSync
+            var overlayLockTapCount by remember(title, artist) { mutableStateOf(0) }
+            var lastOverlayLockTapMs by remember(title, artist) { mutableStateOf(0L) }
             val effectiveShowTranslation = showTranslationState || (userSettingsState?.showTranslation == true)
+
+            val dragModifier = if (!isLocked) {
+                Modifier.pointerInput(isMinimized, customWidthDp) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        offsetX += dragAmount.x
+                        offsetY += dragAmount.y
+
+                        val density = resources.displayMetrics.density
+                        val currentWidth = (customWidthDp * density).toInt()
+
+                        val maxDragX = (resources.displayMetrics.widthPixels - currentWidth).toFloat().coerceAtLeast(0f)
+                        val maxDragY = (resources.displayMetrics.heightPixels - 180).toFloat().coerceAtLeast(0f)
+
+                        offsetX = offsetX.coerceIn(0f, maxDragX)
+                        offsetY = offsetY.coerceIn(0f, maxDragY)
+
+                        params.x = offsetX.roundToInt()
+                        params.y = offsetY.roundToInt()
+                        safeUpdateViewLayout()
+                    }
+                }
+            } else {
+                Modifier
+            }
 
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .pointerInput(isMinimized, customWidthDp, isLocked) {
-                        if (!isLocked) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                offsetX += dragAmount.x
-                                offsetY += dragAmount.y
-                                
-                                val density = resources.displayMetrics.density
-                                val currentWidth = (customWidthDp * density).toInt()
-                                
-                                val maxDragX = (resources.displayMetrics.widthPixels - currentWidth).toFloat().coerceAtLeast(0f)
-                                val maxDragY = (resources.displayMetrics.heightPixels - 180).toFloat().coerceAtLeast(0f)
-                                
-                                offsetX = offsetX.coerceIn(0f, maxDragX)
-                                offsetY = offsetY.coerceIn(0f, maxDragY)
-                                
-                                params.x = offsetX.roundToInt()
-                                params.y = offsetY.roundToInt()
-                                safeUpdateViewLayout()
-                            }
-                        } else {
-                            detectTapGestures(
-                                onDoubleTap = {
-                                    unlockOverlay()
-                                }
-                            )
-                        }
-                    },
+                    .then(dragModifier),
                 shape = RoundedCornerShape(20.dp),
                 border = cardBorder,
                 colors = CardDefaults.cardColors(
@@ -872,86 +1134,6 @@ class FloatingOverlayService : Service() {
                         .padding(horizontal = 14.dp, vertical = if (isLockedPanelInvisible) 2.dp else 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = isLocked && showLockHintHUD && !showControlsWhenLocked,
-                        enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
-                        exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 6.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0xEE14141E))
-                                .border(1.dp, Color(0xFFFFB74D).copy(alpha = 0.75f), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFFFFB74D), modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    "Double-tap panel to unlock",
-                                    fontSize = 10.sp,
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    androidx.compose.animation.AnimatedVisibility(
-                        visible = isLocked && showControlsWhenLocked,
-                        enter = androidx.compose.animation.fadeIn() + androidx.compose.animation.expandVertically(),
-                        exit = androidx.compose.animation.fadeOut() + androidx.compose.animation.shrinkVertically()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black.copy(alpha = 0.94f))
-                                .border(1.dp, Color(0xFFFFB74D).copy(alpha = 0.85f), RoundedCornerShape(12.dp))
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(end = 8.dp)
-                                    .clickable {
-                                        showControlsWhenLocked = false
-                                        lockOverlay()
-                                    },
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Lock, contentDescription = "Tap to unlock", tint = Color(0xFFFFB74D), modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Column {
-                                    Text("Panel Locked", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("Tap Unlock or double-tap card", fontSize = 8.5.sp, color = Color.LightGray.copy(alpha = 0.85f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                            Button(
-                                onClick = {
-                                    showControlsWhenLocked = false
-                                    lockOverlay()
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFFFFB74D),
-                                    contentColor = Color.Black
-                                ),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.heightIn(min = 36.dp).testTag("floating_overlay_unlock_btn")
-                            ) {
-                                Icon(Icons.Default.LockOpen, contentDescription = null, tint = Color.Black, modifier = Modifier.size(13.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Unlock", fontSize = 11.sp, color = Color.Black, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
-                            }
-                        }
-                    }
-
                     if (!isLocked) {
                         // Modern handle indicator
                         Box(
@@ -973,14 +1155,14 @@ class FloatingOverlayService : Service() {
                             IconButton(
                                 onClick = onLock,
                                 modifier = Modifier
-                                    .size(30.dp)
+                                    .size(36.dp)
                                     .testTag("floating_overlay_lock_btn")
                             ) {
                                 Icon(
                                     imageVector = if (isLocked) Icons.Default.Lock else Icons.Default.LockOpen,
                                     contentDescription = if (isLocked) "Unlock floating overlay" else "Lock floating overlay",
                                     tint = if (isLocked) Color(0xFFFFB74D) else Color.White.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(17.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                             }
                             if (isLocked) {
@@ -1027,106 +1209,97 @@ class FloatingOverlayService : Service() {
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { isMinimized = true }, modifier = Modifier.size(28.dp)) {
+                            IconButton(onClick = { isMinimized = true }, modifier = Modifier.size(36.dp)) {
                                 Icon(
                                     imageVector = Icons.Default.Minimize,
                                     contentDescription = "Minimize",
-                                    tint = Color.White.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(16.dp)
+                                    tint = Color.White.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
-                            IconButton(
-                                onClick = {
-                                    scope.launch(Dispatchers.IO) {
-                                        val songKey = "${MediaStateHolder.currentArtist.value.trim().lowercase()} - ${MediaStateHolder.currentTitle.value.trim().lowercase()}"
-                                        try {
-                                            dao.deleteCachedLyrics(songKey)
-                                        } catch (_: Exception) {}
-                                        MediaNotificationListener.ensureConnectedAndRefresh(context)
-                                        MediaStateHolder.forceRefreshLyrics()
-                                        withContext(Dispatchers.Main) {
-                                            Toast.makeText(context, "Refreshing synchronized lyrics...", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "Refresh Lyrics",
-                                    tint = paletteActiveColor,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            IconButton(onClick = { isSettingsOpen = !isSettingsOpen }, modifier = Modifier.size(28.dp)) {
+                            IconButton(onClick = { isSettingsOpen = !isSettingsOpen }, modifier = Modifier.size(36.dp)) {
                                 Icon(
                                     imageVector = Icons.Default.Tune,
                                     contentDescription = "Overlay appearance settings",
-                                    tint = if (isSettingsOpen) paletteActiveColor else Color.White.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(16.dp)
+                                    tint = if (isSettingsOpen) paletteActiveColor else Color.White.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
-                            IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+                            IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
                                     contentDescription = "Close",
-                                    tint = Color.White.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(16.dp)
+                                    tint = Color.White.copy(alpha = 0.78f),
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                         }
                     }
 
-                    // Expandable minimal quick controls drawer (advanced styling is in the in-app Overlay tab)
+                    // Expandable scrollable quick options drawer
                     AnimatedVisibility(
                         visible = isSettingsOpen,
                         enter = expandVertically() + fadeIn(),
                         exit = shrinkVertically() + fadeOut()
                     ) {
+                        val ctrlFg = paletteActiveColor.contrastForeground()
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 6.dp, bottom = 8.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black.copy(alpha = 0.72f))
-                                .padding(10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
+                                .padding(top = 6.dp, bottom = 6.dp)
+                                .heightIn(max = 240.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Black.copy(alpha = 0.78f))
+                                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text(
-                                text = "QUICK OVERLAY CONTROLS",
-                                fontSize = 8.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = paletteActiveColor,
-                                letterSpacing = 1.5.sp
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-
-                            // 1. WINDOW SIZE PRESET
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Window Size (${customWidthDp.toInt()}x${customLyricsHeightDp.toInt()}dp)",
+                                    text = "PANEL OPTIONS",
                                     fontSize = 9.sp,
-                                    color = Color.LightGray,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = paletteActiveColor,
+                                    letterSpacing = 1.4.sp
                                 )
-                                Row {
+                                Text(
+                                    text = "${customWidthDp.toInt()}×${customLyricsHeightDp.toInt()}dp",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color.White.copy(alpha = 0.08f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+
+                            // 1. WINDOW SIZE PRESETS (Full-width non-crowded segmented row)
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Text("Window Size", fontSize = 10.sp, color = Color.LightGray, fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                     listOf("Compact", "Standard", "Wide").forEach { preset ->
                                         val isSelected = sizePreset == preset
                                         Box(
                                             modifier = Modifier
-                                                .padding(horizontal = 2.dp)
-                                                .clip(RoundedCornerShape(5.dp))
+                                                .weight(1f)
+                                                .heightIn(min = 34.dp)
+                                                .clip(RoundedCornerShape(8.dp))
                                                 .background(if (isSelected) paletteActiveColor else Color.White.copy(alpha = 0.08f))
                                                 .clickable {
                                                     sizePreset = preset
                                                     when (preset) {
                                                         "Compact" -> {
                                                             customWidthDp = 280f
-                                                            customLyricsHeightDp = 110f
+                                                            customLyricsHeightDp = 115f
                                                         }
                                                         "Standard" -> {
                                                             customWidthDp = 340f
@@ -1138,33 +1311,201 @@ class FloatingOverlayService : Service() {
                                                         }
                                                     }
                                                 }
-                                                .padding(horizontal = 6.dp, vertical = 3.dp)
+                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
                                         ) {
                                             Text(
                                                 text = preset,
-                                                fontSize = 8.sp,
+                                                fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = if (isSelected) paletteActiveColor.contrastForeground() else Color.White
+                                                color = if (isSelected) ctrlFg else Color.White,
+                                                maxLines = 1,
+                                                softWrap = false
                                             )
                                         }
                                     }
                                 }
                             }
 
-                            Spacer(modifier = Modifier.height(8.dp))
+                            // 2. LINE MODE & ALIGNMENT
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Lyrics Mode & Alignment", fontSize = 10.sp, color = Color.LightGray, fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("MultiLine" to "Multi-Line", "MonoLine" to "Single Line").forEach { (modeVal, label) ->
+                                        val isSelected = floatingLineMode.equals(modeVal, ignoreCase = true)
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 34.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (isSelected) paletteActiveColor else Color.White.copy(alpha = 0.08f))
+                                                .clickable {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val current = userSettingsState ?: UserSettingsEntity()
+                                                        dao.saveUserSettings(current.copy(floatingLineMode = modeVal))
+                                                    }
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSelected) ctrlFg else Color.White,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("Left", "Center", "Right").forEach { alignVal ->
+                                        val isSelected = floatingAlignment.equals(alignVal, ignoreCase = true)
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 32.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (isSelected) paletteActiveColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
+                                                .border(1.dp, if (isSelected) paletteActiveColor else Color.White.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val current = userSettingsState ?: UserSettingsEntity()
+                                                        dao.saveUserSettings(current.copy(floatingAlignment = alignVal))
+                                                    }
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = alignVal,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSelected) paletteActiveColor else Color.White,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
 
-                            // 2. OPACITY SLIDER
+                            // 3. TEXT SIZE & GHOST-LOCK TOGGLE
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "Opacity: ${(opacity.coerceIn(0.2f, 0.95f) * 100).toInt()}%",
-                                    fontSize = 9.sp,
-                                    color = Color.LightGray,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color.White.copy(alpha = 0.06f))
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Size", fontSize = 9.5.sp, color = Color.LightGray, fontWeight = FontWeight.Bold)
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(Color.White.copy(alpha = 0.10f))
+                                                .clickable {
+                                                    val next = (overlayFontSizeVal - 2f).coerceIn(14f, 32f)
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val current = userSettingsState ?: UserSettingsEntity()
+                                                        dao.saveUserSettings(current.copy(overlayFontSize = next))
+                                                    }
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("-", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        }
+                                        Text("${overlayFontSizeVal.toInt()}sp", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.ExtraBold)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(Color.White.copy(alpha = 0.10f))
+                                                .clickable {
+                                                    val next = (overlayFontSizeVal + 2f).coerceIn(14f, 32f)
+                                                    scope.launch(Dispatchers.IO) {
+                                                        val current = userSettingsState ?: UserSettingsEntity()
+                                                        dao.saveUserSettings(current.copy(overlayFontSize = next))
+                                                    }
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("+", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .heightIn(min = 34.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isGhostLockEnabled) paletteActiveColor.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                                        .border(1.dp, if (isGhostLockEnabled) paletteActiveColor else Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            if (!isServicePremium) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "AuraLyrics Pro required for Ghost-Lock Mode. Sign in or enable QA Test Mode in Settings.",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            } else {
+                                                scope.launch(Dispatchers.IO) {
+                                                    val current = userSettingsState ?: UserSettingsEntity()
+                                                    dao.saveUserSettings(current.copy(isGhostLockEnabled = !isGhostLockEnabled))
+                                                }
+                                            }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.VisibilityOff,
+                                        contentDescription = "Ghost Lock",
+                                        tint = if (isGhostLockEnabled) paletteActiveColor else Color.LightGray,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isGhostLockEnabled) "Ghost On" else "Ghost Off",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isGhostLockEnabled) paletteActiveColor else Color.White,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
+                            // 4. OPACITY SLIDER
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Panel Opacity", fontSize = 10.sp, color = Color.LightGray, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = "${(opacity.coerceIn(0.2f, 0.95f) * 100).toInt()}%",
+                                        fontSize = 10.sp,
+                                        color = paletteActiveColor,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
                                 Slider(
                                     value = opacity.coerceIn(0.2f, 0.95f),
                                     onValueChange = { newVal ->
@@ -1174,7 +1515,7 @@ class FloatingOverlayService : Service() {
                                         }
                                     },
                                     valueRange = 0.2f..0.95f,
-                                    modifier = Modifier.width(135.dp).height(20.dp),
+                                    modifier = Modifier.fillMaxWidth(),
                                     colors = SliderDefaults.colors(
                                         thumbColor = paletteActiveColor,
                                         activeTrackColor = paletteActiveColor,
@@ -1183,9 +1524,7 @@ class FloatingOverlayService : Service() {
                                 )
                             }
 
-                            Spacer(modifier = Modifier.height(8.dp))
-
-                            // 3. SYNC OFFSET ADJUSTMENT
+                            // 5. SYNC OFFSET ADJUSTMENT
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1194,7 +1533,7 @@ class FloatingOverlayService : Service() {
                                 ) {
                                     Text(
                                         text = "Sync Offset",
-                                        fontSize = 9.sp,
+                                        fontSize = 10.sp,
                                         color = Color.LightGray,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -1204,7 +1543,7 @@ class FloatingOverlayService : Service() {
                                             text = textOffset,
                                             color = if (offsetState != 0L) paletteActiveColor else Color.White,
                                             fontWeight = FontWeight.ExtraBold,
-                                            fontSize = 9.sp,
+                                            fontSize = 10.sp,
                                             maxLines = 1,
                                             softWrap = false,
                                             modifier = Modifier.padding(end = if (offsetState != 0L) 4.dp else 0.dp)
@@ -1212,35 +1551,51 @@ class FloatingOverlayService : Service() {
                                         if (offsetState != 0L) {
                                             IconButton(
                                                 onClick = { MediaStateHolder.resetLyricsOffset() },
-                                                modifier = Modifier.size(22.dp)
+                                                modifier = Modifier.size(30.dp)
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Default.Refresh,
                                                     contentDescription = "Reset offset",
                                                     tint = paletteActiveColor,
-                                                    modifier = Modifier.size(12.dp)
+                                                    modifier = Modifier.size(14.dp)
                                                 )
                                             }
                                         }
                                     }
                                 }
-                                Spacer(modifier = Modifier.height(4.dp))
+                                Spacer(modifier = Modifier.height(5.dp))
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    listOf(-500L to "-500ms", -100L to "-100ms", -50L to "-50ms", 50L to "+50ms", 100L to "+100ms", 500L to "+500ms").forEach { (delta, label) ->
+                                    listOf(-500L to "-500ms", -100L to "-100ms", -50L to "-50ms").forEach { (delta, label) ->
                                         Button(
                                             onClick = { MediaStateHolder.adjustLyricsOffset(delta) },
                                             colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                                            contentPadding = PaddingValues(horizontal = 7.dp, vertical = 4.dp),
-                                            shape = RoundedCornerShape(6.dp),
-                                            modifier = Modifier.heightIn(min = 28.dp)
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.weight(1f).heightIn(min = 32.dp)
                                         ) {
-                                            Text(label, fontSize = 8.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                            Text(label, fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf(50L to "+50ms", 100L to "+100ms", 500L to "+500ms").forEach { (delta, label) ->
+                                        Button(
+                                            onClick = { MediaStateHolder.adjustLyricsOffset(delta) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.weight(1f).heightIn(min = 32.dp)
+                                        ) {
+                                            Text(label, fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
                                         }
                                     }
                                 }
@@ -1248,7 +1603,7 @@ class FloatingOverlayService : Service() {
                                     value = offsetState.toFloat().coerceIn(-3000f, 3000f),
                                     onValueChange = { MediaStateHolder.setLyricsOffset(it.toLong()) },
                                     valueRange = -3000f..3000f,
-                                    modifier = Modifier.fillMaxWidth().height(18.dp).padding(horizontal = 6.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                                     colors = SliderDefaults.colors(
                                         thumbColor = paletteActiveColor,
                                         activeTrackColor = paletteActiveColor,
@@ -1256,15 +1611,6 @@ class FloatingOverlayService : Service() {
                                     )
                                 )
                             }
-
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Fonts, colors, weights & layout options are in the in-app Overlay tab",
-                                fontSize = 8.sp,
-                                color = Color.White.copy(alpha = 0.55f),
-                                fontFamily = FontFamily.SansSerif,
-                                textAlign = TextAlign.Center
-                            )
                         }
                     }
 
@@ -1277,23 +1623,23 @@ class FloatingOverlayService : Service() {
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
                             .padding(bottom = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // Romanize Shortcut Pill
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(50))
                                 .background(if (!useNativeScriptState) Color(0xFF8B93FF).copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
                                 .border(1.dp, if (!useNativeScriptState) Color(0xFF8B93FF) else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
                                 .clickable { MediaStateHolder.toggleUseNativeScript() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = if (useNativeScriptState) "देव" else "Eng",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Black,
                                 color = paletteActiveColor,
                                 maxLines = 1,
@@ -1302,7 +1648,7 @@ class FloatingOverlayService : Service() {
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (useNativeScriptState) "Romanize" else "Romanized",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 maxLines = 1,
@@ -1313,7 +1659,7 @@ class FloatingOverlayService : Service() {
                         // 2. Translate Shortcut Pill
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(50))
                                 .background(if (effectiveShowTranslation) paletteActiveColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
                                 .border(1.dp, if (effectiveShowTranslation) paletteActiveColor else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
@@ -1326,19 +1672,19 @@ class FloatingOverlayService : Service() {
                                         }
                                     }
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Translate,
                                 contentDescription = "Translate",
                                 tint = if (effectiveShowTranslation) paletteActiveColor else Color.White.copy(alpha = 0.75f),
-                                modifier = Modifier.size(11.dp)
+                                modifier = Modifier.size(12.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "Translate",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (effectiveShowTranslation) paletteActiveColor else Color.White,
                                 maxLines = 1,
@@ -1349,7 +1695,7 @@ class FloatingOverlayService : Service() {
                         // 3. Context / Meaning Shortcut Pill
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(50))
                                 .background(if (showMeaningState) paletteActiveColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
                                 .border(1.dp, if (showMeaningState) paletteActiveColor else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
@@ -1362,19 +1708,19 @@ class FloatingOverlayService : Service() {
                                         }
                                     }
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Default.AutoAwesome,
                                 contentDescription = "Context & Meaning",
                                 tint = if (showMeaningState) paletteActiveColor else Color.White.copy(alpha = 0.75f),
-                                modifier = Modifier.size(11.dp)
+                                modifier = Modifier.size(12.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "Context",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (showMeaningState) paletteActiveColor else Color.White,
                                 maxLines = 1,
@@ -1385,26 +1731,58 @@ class FloatingOverlayService : Service() {
                         // Word-by-Word Karaoke Sync Shortcut Pill
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(50))
-                                .background(if (isWordSyncEnabled) paletteActiveColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
-                                .border(1.dp, if (isWordSyncEnabled) paletteActiveColor else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
-                                .clickable { MediaStateHolder.toggleWordByWordSync() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .background(if (effectiveWordSync) paletteActiveColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, if (effectiveWordSync) paletteActiveColor else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
+                                .clickable {
+                                    if (isOverlayWordSyncUnavailable || lyrics.isEmpty()) {
+                                        val now = android.os.SystemClock.elapsedRealtime()
+                                        if (now - lastOverlayLockTapMs <= 1800L) {
+                                            overlayLockTapCount += 1
+                                        } else {
+                                            overlayLockTapCount = 1
+                                        }
+                                        lastOverlayLockTapMs = now
+                                        if (overlayLockTapCount >= 2) {
+                                            overlayLockTapCount = 0
+                                            Toast.makeText(
+                                                context,
+                                                "Word sync unavailable for this song • Playing in Line Sync",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    } else if (!isServicePremium) {
+                                        Toast.makeText(
+                                            context,
+                                            "AuraLyrics Pro required for Word-by-Word Sync. Enable QA Test Mode in Settings.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        val next = !isWordSyncEnabled
+                                        MediaStateHolder.setWordByWordSync(next)
+                                        userSettingsState?.let { currentSettings ->
+                                            scope.launch(Dispatchers.IO) {
+                                                dao.saveUserSettings(currentSettings.copy(isWordByWordSyncEnabled = next))
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Default.SpatialAudio,
+                                imageVector = if (!isServicePremium || isOverlayWordSyncUnavailable) Icons.Default.Lock else Icons.Default.SpatialAudio,
                                 contentDescription = "Word Karaoke",
-                                tint = if (isWordSyncEnabled) paletteActiveColor else Color.White.copy(alpha = 0.75f),
-                                modifier = Modifier.size(11.dp)
+                                tint = if (effectiveWordSync) paletteActiveColor else Color.White.copy(alpha = 0.75f),
+                                modifier = Modifier.size(12.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Word Sync",
-                                fontSize = 9.sp,
+                                text = if (effectiveWordSync) "Word Sync" else "Line Sync",
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isWordSyncEnabled) paletteActiveColor else Color.White,
+                                color = if (effectiveWordSync) paletteActiveColor else Color.White,
                                 maxLines = 1,
                                 softWrap = false
                             )
@@ -1413,7 +1791,7 @@ class FloatingOverlayService : Service() {
                         // Re-Search Lyrics Shortcut Pill (Incorrect lyrics? Search again)
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(50))
                                 .background(Color.White.copy(alpha = 0.12f))
                                 .border(1.dp, paletteActiveColor.copy(alpha = 0.6f), RoundedCornerShape(50))
@@ -1421,19 +1799,59 @@ class FloatingOverlayService : Service() {
                                     MediaStateHolder.reSearchLyrics()
                                     Toast.makeText(context, "Re-searching synchronized lyrics...", Toast.LENGTH_SHORT).show()
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Search,
                                 contentDescription = "Re-Search Lyrics",
                                 tint = paletteActiveColor,
-                                modifier = Modifier.size(11.dp)
+                                modifier = Modifier.size(12.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "Re-Search",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+
+                        // Refresh Lyrics Shortcut Pill
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 34.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
+                                .clickable {
+                                    scope.launch(Dispatchers.IO) {
+                                        val songKey = "${MediaStateHolder.currentArtist.value.trim().lowercase()} - ${MediaStateHolder.currentTitle.value.trim().lowercase()}"
+                                        try {
+                                            dao.deleteCachedLyrics(songKey)
+                                        } catch (_: Exception) {}
+                                        MediaNotificationListener.ensureConnectedAndRefresh(context)
+                                        MediaStateHolder.forceRefreshLyrics()
+                                        withContext(Dispatchers.Main) {
+                                            Toast.makeText(context, "Refreshing synchronized lyrics...", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Refresh Lyrics",
+                                tint = paletteActiveColor,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Refresh",
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 maxLines = 1,
@@ -1447,6 +1865,8 @@ class FloatingOverlayService : Service() {
                     Box(modifier = Modifier.fillMaxWidth()) {
                         if (lyrics.isEmpty()) {
                         val isCapturingAudio by AudioCaptureService.isCapturing.collectAsState()
+                        val captureStatusMsg by AudioCaptureService.captureStatusText.collectAsState()
+                        val captureErrorMsg by AudioCaptureService.terminalError.collectAsState()
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1454,8 +1874,12 @@ class FloatingOverlayService : Service() {
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = if (isCapturingAudio) "Listening to audio around you..." else "No active lyrics sync detected yet.\nPlay a song or tap below to detect or re-search!",
-                                color = Color.White.copy(alpha = 0.7f),
+                                text = when {
+                                    isCapturingAudio -> captureStatusMsg.ifBlank { "Listening to audio around you..." }
+                                    !captureErrorMsg.isNullOrBlank() -> captureErrorMsg!!
+                                    else -> "No active lyrics sync detected yet.\nPlay a song or tap below to detect or re-search!"
+                                },
+                                color = if (!isCapturingAudio && !captureErrorMsg.isNullOrBlank()) Color(0xFFFFAB91) else Color.White.copy(alpha = 0.7f),
                                 textAlign = TextAlign.Center,
                                 fontSize = 11.sp,
                                 style = TextStyle(shadow = textShadow)
@@ -1469,6 +1893,7 @@ class FloatingOverlayService : Service() {
                                 // Solution 1: Acoustic Audio Radar Button (with runtime mic permission guard)
                                 val identifierFg = paletteActiveColor.contrastForeground()
                                 Button(
+                                    enabled = !isLocked,
                                     onClick = {
                                         val hasMic = ContextCompat.checkSelfPermission(
                                             context,
@@ -1489,15 +1914,15 @@ class FloatingOverlayService : Service() {
                                         containerColor = paletteActiveColor,
                                         contentColor = identifierFg
                                     ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     shape = RoundedCornerShape(50),
-                                    modifier = Modifier.heightIn(min = 34.dp)
+                                    modifier = Modifier.heightIn(min = 40.dp)
                                 ) {
-                                    Icon(Icons.Default.GraphicEq, contentDescription = "Song Identifier", tint = identifierFg, modifier = Modifier.size(13.dp))
+                                    Icon(Icons.Default.GraphicEq, contentDescription = "Song Identifier", tint = identifierFg, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
                                         text = if (isCapturingAudio) "Listening..." else "Song Identifier",
-                                        fontSize = 9.5.sp,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = identifierFg,
                                         maxLines = 1,
@@ -1507,6 +1932,7 @@ class FloatingOverlayService : Service() {
                                 }
                                 // Solution 2: Re-Search Lyrics Button (Search again if incorrect/missing)
                                 OutlinedButton(
+                                    enabled = !isLocked,
                                     onClick = {
                                         MediaNotificationListener.ensureConnectedAndRefresh(context)
                                         MediaStateHolder.reSearchLyrics()
@@ -1514,15 +1940,15 @@ class FloatingOverlayService : Service() {
                                     },
                                     border = BorderStroke(1.dp, paletteActiveColor.copy(alpha = 0.85f)),
                                     colors = ButtonDefaults.outlinedButtonColors(containerColor = paletteActiveColor.copy(alpha = 0.15f)),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     shape = RoundedCornerShape(50),
-                                    modifier = Modifier.heightIn(min = 34.dp)
+                                    modifier = Modifier.heightIn(min = 40.dp)
                                 ) {
-                                    Icon(Icons.Default.Search, contentDescription = "Re-Search Lyrics", tint = paletteActiveColor, modifier = Modifier.size(13.dp))
+                                    Icon(Icons.Default.Search, contentDescription = "Re-Search Lyrics", tint = paletteActiveColor, modifier = Modifier.size(14.dp))
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
                                         text = "Re-Search",
-                                        fontSize = 9.5.sp,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = Color.White,
                                         maxLines = 1,
@@ -1531,19 +1957,20 @@ class FloatingOverlayService : Service() {
                                     )
                                 }
                                 OutlinedButton(
+                                    enabled = !isLocked,
                                     onClick = {
                                         MediaNotificationListener.ensureConnectedAndRefresh(context)
                                     },
                                     border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     shape = RoundedCornerShape(50),
-                                    modifier = Modifier.heightIn(min = 34.dp)
+                                    modifier = Modifier.heightIn(min = 40.dp)
                                 ) {
-                                    Icon(Icons.Default.Sync, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Icon(Icons.Default.Sync, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
                                     Text(
                                         text = "Sync",
-                                        fontSize = 9.5.sp,
+                                        fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = Color.White,
                                         maxLines = 1,
@@ -1554,23 +1981,30 @@ class FloatingOverlayService : Service() {
                             }
                         }
                     } else {
-                        if (layoutMode == "Horizontal Single" || floatingLineMode == "MonoLine" || floatingDisplayStyle == "Mono Line") {
-                            AnimatedContent(
-                                targetState = activeIndex,
-                                transitionSpec = {
-                                    (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
-                                     slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
-                                        .togetherWith(
-                                            fadeOut(animationSpec = tween(350, easing = FastOutSlowInEasing)) +
-                                            slideOutVertically(animationSpec = tween(350, easing = FastOutSlowInEasing)) { -it / 8 }
-                                        )
-                                },
-                                label = "overlay_single_line_crossfade",
+                        val listHeight = if (isLandscape) (customLyricsHeightDp * 0.65f).coerceIn(70f, 220f).dp else customLyricsHeightDp.dp
+                        if (floatingLineMode == "MonoLine" || floatingDisplayStyle == "Mono Line") {
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = (customLyricsHeightDp * 0.55f).dp)
-                                    .padding(vertical = 12.dp, horizontal = 4.dp)
-                            ) { targetIdx ->
+                                    .height(listHeight),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedContent(
+                                    targetState = activeIndex,
+                                    contentAlignment = Alignment.Center,
+                                    transitionSpec = {
+                                        (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
+                                         slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
+                                            .togetherWith(
+                                                fadeOut(animationSpec = tween(350, easing = FastOutSlowInEasing)) +
+                                                slideOutVertically(animationSpec = tween(350, easing = FastOutSlowInEasing)) { -it / 8 }
+                                            )
+                                    },
+                                    label = "overlay_single_line_crossfade",
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp)
+                                ) { targetIdx ->
                                 val isCaps = userSettingsState?.isAllCapsLyrics == true || floatingDisplayStyle.equals("ALL CAPS", ignoreCase = true)
                                 val activeLineObj = lyrics.getOrNull(targetIdx)
                                 val rawText = activeLineObj?.text ?: ""
@@ -1656,53 +2090,112 @@ class FloatingOverlayService : Service() {
                                     }
                                 }
                             }
+                            }
                         } else {
                             val listState = rememberLazyListState()
-                            LaunchedEffect(activeIndex, lyrics.size) {
-                                if (lyrics.isNotEmpty() && activeIndex in lyrics.indices) {
+                            val density = androidx.compose.ui.platform.LocalDensity.current
+                            var isUserInteracting by remember { mutableStateOf(false) }
+
+                            LaunchedEffect(listState.interactionSource) {
+                                listState.interactionSource.interactions.collect { interaction ->
+                                    when (interaction) {
+                                        is DragInteraction.Start -> isUserInteracting = true
+                                        is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                                            kotlinx.coroutines.delay(3000)
+                                            isUserInteracting = false
+                                        }
+                                    }
+                                }
+                            }
+
+                            val activeItemSizePx by remember(activeIndex) {
+                                derivedStateOf {
+                                    listState.layoutInfo.visibleItemsInfo.find { it.index == activeIndex }?.size ?: 0
+                                }
+                            }
+                            val viewportHeightPx by remember {
+                                derivedStateOf { listState.layoutInfo.viewportSize.height }
+                            }
+                            val beforePaddingPx by remember {
+                                derivedStateOf { listState.layoutInfo.beforeContentPadding }
+                            }
+
+                            LaunchedEffect(
+                                activeIndex,
+                                lyrics.size,
+                                isUserInteracting,
+                                activeItemSizePx,
+                                viewportHeightPx,
+                                beforePaddingPx,
+                                isLocked,
+                                isSettingsOpen,
+                                customLyricsHeightDp,
+                                floatingLineMode,
+                                effectiveShowTranslation,
+                                showMeaningState
+                            ) {
+                                if (lyrics.isNotEmpty() && activeIndex in lyrics.indices && !isUserInteracting && viewportHeightPx > 0) {
                                     try {
                                         val maxIdx = (lyrics.size - 1).coerceAtLeast(0)
-                                        val targetIdx = (activeIndex - 1).coerceIn(0, maxIdx)
-                                        listState.animateScrollToItem(targetIdx)
+                                        val targetIdx = activeIndex.coerceIn(0, maxIdx)
+                                        val itemInfo = listState.layoutInfo.visibleItemsInfo.find { it.index == targetIdx }
+                                        val itemSizePx = itemInfo?.size ?: with(density) { 40.dp.roundToPx() }
+                                        val resolvedBeforePad = if (beforePaddingPx > 0) beforePaddingPx else viewportHeightPx / 2
+                                        val scrollOffset = com.example.ui.components.computeCenterScrollOffsetPx(
+                                            viewportHeightPx = viewportHeightPx,
+                                            beforeContentPaddingPx = resolvedBeforePad,
+                                            itemSizePx = itemSizePx
+                                        )
+                                        if (kotlin.math.abs(targetIdx - listState.firstVisibleItemIndex) > 6) {
+                                            listState.scrollToItem(targetIdx, scrollOffset)
+                                        } else {
+                                            listState.animateScrollToItem(targetIdx, scrollOffset)
+                                        }
                                     } catch (_: Throwable) {}
                                 }
                             }
 
-                            val listHeight = if (isLandscape) (customLyricsHeightDp * 0.65f).coerceIn(70f, 220f).dp else customLyricsHeightDp.dp
-
                             // Spotify / Apple Music Style High-Contrast Synced Lyrics Stage
-                            LazyColumn(
-                                state = listState,
-                                userScrollEnabled = !isLocked,
+                            BoxWithConstraints(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(listHeight)
-                                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                                    .drawWithContent {
-                                        drawContent()
-                                        // Fade top out
-                                        drawRect(
-                                            brush = Brush.verticalGradient(
-                                                colors = listOf(Color.Transparent, Color.Black),
-                                                startY = 0f,
-                                                endY = 32f
-                                            ),
-                                            blendMode = BlendMode.DstIn
-                                        )
-                                        // Fade bottom out
-                                        drawRect(
-                                            brush = Brush.verticalGradient(
-                                                colors = listOf(Color.Black, Color.Transparent),
-                                                startY = size.height - 32f,
-                                                endY = size.height
-                                            ),
-                                            blendMode = BlendMode.DstIn
-                                        )
-                                    },
-                                horizontalAlignment = hAlignment,
-                                contentPadding = PaddingValues(vertical = 10.dp)
                             ) {
-                                itemsIndexed(lyrics) { idx, line ->
+                                val verticalCenterPad = com.example.ui.components.computeLyricsCenterContentPaddingDp(maxHeight)
+                                LazyColumn(
+                                    state = listState,
+                                    userScrollEnabled = !isLocked,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                        .drawWithContent {
+                                            drawContent()
+                                            // Fade top out
+                                            drawRect(
+                                                brush = Brush.verticalGradient(
+                                                    colors = listOf(Color.Transparent, Color.Black),
+                                                    startY = 0f,
+                                                    endY = 32f
+                                                ),
+                                                blendMode = BlendMode.DstIn
+                                            )
+                                            // Fade bottom out
+                                            drawRect(
+                                                brush = Brush.verticalGradient(
+                                                    colors = listOf(Color.Black, Color.Transparent),
+                                                    startY = size.height - 32f,
+                                                    endY = size.height
+                                                ),
+                                                blendMode = BlendMode.DstIn
+                                            )
+                                        },
+                                    horizontalAlignment = hAlignment,
+                                    contentPadding = PaddingValues(vertical = verticalCenterPad)
+                                ) {
+                                itemsIndexed(
+                                    items = lyrics,
+                                    key = { idx, line -> "${idx}_${line.timeMs}_${line.text.hashCode()}" }
+                                ) { idx, line ->
                                     val isActive = idx == activeIndex
                                     val animatedColor by animateColorAsState(
                                         targetValue = if (isActive) effectiveActiveColor else paletteInactiveColor.copy(alpha = 0.45f),
@@ -1742,8 +2235,16 @@ class FloatingOverlayService : Service() {
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(if (isLockedPanelInvisible) Color.Transparent else animatedBgColor)
                                             .clickable(enabled = !isLocked) {
+                                                isUserInteracting = false
+                                                val isExt = MediaStateHolder.isExternalStandaloneMode()
                                                 MediaStateHolder.syncToLine(line.timeMs)
-                                                Toast.makeText(context, "Synced lyrics to this line (${line.timeMs / 1000}s)", Toast.LENGTH_SHORT).show()
+                                                val secs = line.timeMs / 1000L
+                                                val timeFmt = "%d:%02d".format(secs / 60L, secs % 60L)
+                                                Toast.makeText(
+                                                    context,
+                                                    if (isExt) "Jumped & playing from $timeFmt" else "Synced lyrics to line ($timeFmt)",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
                                             }
                                             .padding(vertical = 5.dp, horizontal = 8.dp),
                                         horizontalAlignment = hAlignment
@@ -1760,7 +2261,7 @@ class FloatingOverlayService : Service() {
                                             )
                                         }
 
-                                        if (isActive && isWordSyncEnabled) {
+                                        if (isActive && effectiveWordSync) {
                                             com.example.ui.components.WordByWordLyricLine(
                                                 line = line,
                                                 displayText = lineDisplayText,
@@ -1827,9 +2328,11 @@ class FloatingOverlayService : Service() {
                                         }
                                     }
                                 }
+                                }
+                            }
                         }
                     }
-                }
+                    }
 
                     if (!isLocked) {
                         Spacer(modifier = Modifier.height(8.dp))
@@ -1915,7 +2418,6 @@ class FloatingOverlayService : Service() {
                             }
                         }
                     }
-                }
             }
         }
     }

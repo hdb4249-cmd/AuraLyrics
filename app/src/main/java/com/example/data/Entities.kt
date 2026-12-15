@@ -35,8 +35,10 @@ data class UserSettingsEntity(
     val floatingLineMode: String = "MultiLine",
     val aodLyricsAlignment: String = "Center",
     val aodLyricsLineMode: String = "MonoLine",
-    val aodBackgroundEffect: String = "Pulse",
-    val panelBackgroundEffect: String = "Pulse",
+    val aodBackgroundEffect: String = "Sync with In-App",
+    val panelBackgroundEffect: String = "None",
+    val aodEffectsEnabled: Boolean = true,
+    val aodOledPowerSaver: Boolean = false,
     val isGhostLockEnabled: Boolean = true,
     val overlayHexColor: String = "#00E5FF",
     val aodBrightnessMode: String = "System Sync", // "System Sync", "Manual", "Auto Ambient"
@@ -45,7 +47,50 @@ data class UserSettingsEntity(
     val aodRespectSystemAod: Boolean = true, // In sync with device AOD enable/disable config
     val aodForceWhenNoSystemAod: Boolean = true, // If device has no hardware/system AOD, allow in-app configuration
     val isAllCapsLyrics: Boolean = false // Render lyrics in ALL CAPS
-)
+) {
+    /**
+     * Returns a sanitized copy with all floats guarded against NaN/Infinity and clamped to safe bounds,
+     * hex color normalized, and blank string preferences restored to safe defaults.
+     */
+    fun sanitized(): UserSettingsEntity {
+        val safeOpacity = if (overlayOpacity.isFinite()) overlayOpacity.coerceIn(0.10f, 1.0f) else 0.75f
+        val safeLyricsFont = if (lyricsFontSize.isFinite()) lyricsFontSize.coerceIn(12f, 44f) else 22f
+        val safeOverlayFont = if (overlayFontSize.isFinite()) overlayFontSize.coerceIn(12f, 40f) else 22f
+        val safeAodBrightness = if (aodManualBrightness.isFinite()) aodManualBrightness.coerceIn(0.01f, 1.0f) else 0.15f
+        val trimmedHex = overlayHexColor.trim()
+        val validHex = if (trimmedHex.matches(Regex("^#([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$"))) {
+            trimmedHex
+        } else {
+            "#00E5FF"
+        }
+        return copy(
+            id = 0,
+            selectedTheme = selectedTheme.ifBlank { "Obsidian Cyber" },
+            selectedFont = selectedFont.ifBlank { "Outfit Geometric" },
+            screenSaver = screenSaver.ifBlank { "Neon Audio Waveform" },
+            lyricsLayout = lyricsLayout.ifBlank { "Vertical Scroll" },
+            overlayOpacity = safeOpacity,
+            aodStyle = aodStyle.ifBlank { "Pixel Minimal" },
+            lyricsFontSize = safeLyricsFont,
+            lyricsFontWeight = lyricsFontWeight.ifBlank { "Bold" },
+            displayStyle = displayStyle.ifBlank { "Simple" },
+            overlayFontSize = safeOverlayFont,
+            overlayFontWeight = overlayFontWeight.ifBlank { "Bold" },
+            overlayColorPalette = overlayColorPalette.ifBlank { "Dynamic Neon" },
+            overlayBackgroundStyle = overlayBackgroundStyle.ifBlank { "Frosted Glass" },
+            lyricsDisplayStyle = lyricsDisplayStyle.ifBlank { "Spotlight" },
+            floatingAlignment = floatingAlignment.ifBlank { "Center" },
+            floatingLineMode = floatingLineMode.ifBlank { "MultiLine" },
+            aodLyricsAlignment = aodLyricsAlignment.ifBlank { "Center" },
+            aodLyricsLineMode = aodLyricsLineMode.ifBlank { "MonoLine" },
+            aodBackgroundEffect = aodBackgroundEffect.ifBlank { "Sync with In-App" },
+            panelBackgroundEffect = panelBackgroundEffect.ifBlank { "None" },
+            overlayHexColor = validHex,
+            aodBrightnessMode = aodBrightnessMode.ifBlank { "System Sync" },
+            aodManualBrightness = safeAodBrightness
+        )
+    }
+}
 
 @Entity(tableName = "cached_lyrics")
 data class CachedLyricEntity(

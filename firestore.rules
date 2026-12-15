@@ -1,0 +1,124 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Zero-trust default deny across all paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        !id.matches('.*(/|\\.\\.).*');
+    }
+
+    function isSignedIn() {
+      return request.auth != null &&
+        request.auth.uid != null &&
+        request.auth.uid != '';
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.token.email == 'hdb4249@gmail.com';
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserAccount(data) {
+      return data.keys().hasAll([
+          'userId',
+          'email',
+          'displayName',
+          'providerId',
+          'premiumActive',
+          'premiumTier',
+          'premiumSource',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'email',
+          'displayName',
+          'providerId',
+          'premiumActive',
+          'premiumTier',
+          'premiumSource',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.userId is string &&
+        data.userId.size() >= 1 &&
+        data.userId.size() <= 128 &&
+        data.email is string &&
+        data.email.size() <= 254 &&
+        data.displayName is string &&
+        data.displayName.size() <= 120 &&
+        data.providerId is string &&
+        data.providerId in ['google.com', 'microsoft.com', 'facebook.com', 'oauth', 'firebase'] &&
+        data.premiumActive is bool &&
+        data.premiumTier is string &&
+        data.premiumTier in ['free', 'pro', 'lifetime'] &&
+        data.premiumSource is string &&
+        data.premiumSource in ['none', 'play_billing', 'admin_grant', 'promo'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+
+      // Clients may initialize their own non-privileged free account record on first sign-in.
+      // Clients can NEVER self-grant premiumActive=true or a paid tier.
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserAccount(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().premiumActive == false &&
+        incoming().premiumTier == 'free' &&
+        incoming().premiumSource == 'none' &&
+        incoming().createdAt <= request.time &&
+        incoming().updatedAt <= request.time;
+
+      // Clients may only sync profile metadata (email, displayName, providerId, updatedAt).
+      // Only verified server/admin processes may change premiumActive, premiumTier, or premiumSource.
+      allow update: if isValidId(userId) &&
+        isValidUserAccount(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt <= request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            incoming().premiumActive == existing().premiumActive &&
+            incoming().premiumTier == existing().premiumTier &&
+            incoming().premiumSource == existing().premiumSource &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'email',
+              'displayName',
+              'providerId',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+  }
+}

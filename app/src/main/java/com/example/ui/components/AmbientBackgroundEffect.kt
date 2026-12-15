@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -39,13 +40,19 @@ fun AmbientBackgroundEffect(
     isAodMode: Boolean = false,
     modifier: Modifier = Modifier,
     isPlaying: Boolean = MediaStateHolder.isPlaying.collectAsState().value,
-    auraColors: List<Color> = MediaStateHolder.auraColors.collectAsState().value,
+    auraColors: List<Color> = emptyList(),
     pixelShiftOffset: IntOffset = IntOffset.Zero,
     activeLineIndex: Int? = null
 ) {
     val cleanName = effectName.trim().lowercase()
     if (cleanName == "none" || cleanName == "off" || cleanName == "pure oled black" || cleanName == "oled black") {
         return
+    }
+
+    val shiftedModifier = if (isAodMode && pixelShiftOffset != IntOffset.Zero) {
+        modifier.offset { pixelShiftOffset }
+    } else {
+        modifier
     }
 
     val motionState = rememberEffectMotionState(
@@ -57,13 +64,122 @@ fun AmbientBackgroundEffect(
         activeLineIndex = activeLineIndex
     )
 
+    val synthTheme = remember(primaryColor, secondaryColor) {
+        com.example.ui.theme.VisualThemePreset(
+            name = "Dynamic",
+            backgroundColor = Color.Black,
+            primaryColor = primaryColor,
+            secondaryColor = secondaryColor,
+            highlightColor = primaryColor,
+            textMutedColor = Color.White.copy(alpha = 0.6f),
+            isOledBlack = isAodMode
+        )
+    }
+
     when {
+        cleanName.contains("waveform") -> {
+            AudioWaveformVisualizer(
+                modifier = shiftedModifier,
+                visualizerStyle = WaveformVisualizerStyle.SPECTRUM_WAVE,
+                theme = synthTheme,
+                isPlaying = isPlaying,
+                isDimmedAod = isAodMode,
+                auraColors = auraColors,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("radial") -> {
+            AudioWaveformVisualizer(
+                modifier = shiftedModifier,
+                visualizerStyle = WaveformVisualizerStyle.RADIAL_PULSE,
+                theme = synthTheme,
+                isPlaying = isPlaying,
+                isDimmedAod = isAodMode,
+                auraColors = auraColors,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("bar") -> {
+            AudioWaveformVisualizer(
+                modifier = shiftedModifier,
+                visualizerStyle = WaveformVisualizerStyle.SYMMETRIC_BARS,
+                theme = synthTheme,
+                isPlaying = isPlaying,
+                isDimmedAod = isAodMode,
+                auraColors = auraColors,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("plasma") || cleanName.contains("liquid") -> {
+            AudioWaveformVisualizer(
+                modifier = shiftedModifier,
+                visualizerStyle = WaveformVisualizerStyle.LIQUID_PLASMA,
+                theme = synthTheme,
+                isPlaying = isPlaying,
+                isDimmedAod = isAodMode,
+                auraColors = auraColors,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("grid") || cleanName.contains("warp") -> {
+            AudioWaveformVisualizer(
+                modifier = shiftedModifier,
+                visualizerStyle = WaveformVisualizerStyle.CYBER_WARP_GRID,
+                theme = synthTheme,
+                isPlaying = isPlaying,
+                isDimmedAod = isAodMode,
+                auraColors = auraColors,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("purple aurora") -> {
+            AuroraWavesSaver(
+                primaryColor = primaryColor,
+                secondaryColor = secondaryColor,
+                isDimmedAod = isAodMode,
+                modifier = shiftedModifier,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("starfield") -> {
+            StarfieldSaver(
+                starColor = primaryColor,
+                isDimmedAod = isAodMode,
+                modifier = shiftedModifier,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("matrix") -> {
+            MatrixRainSaver(
+                primaryColor = primaryColor,
+                isDimmedAod = isAodMode,
+                modifier = shiftedModifier,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("bokeh") -> {
+            BokehDriftSaver(
+                primaryColor = primaryColor,
+                secondaryColor = secondaryColor,
+                isDimmedAod = isAodMode,
+                modifier = shiftedModifier,
+                externalMotionState = motionState
+            )
+        }
+        cleanName.contains("space-dust") || cleanName.contains("space dust") -> {
+            SpaceDustSaver(
+                primaryColor = primaryColor,
+                isDimmedAod = isAodMode,
+                modifier = shiftedModifier,
+                externalMotionState = motionState
+            )
+        }
         cleanName.contains("comet") -> {
             FallingCometsAmbient(
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
                 isAodMode = isAodMode,
-                modifier = modifier,
+                modifier = shiftedModifier,
                 isPlaying = isPlaying,
                 auraColors = auraColors,
                 externalMotionState = motionState
@@ -74,7 +190,7 @@ fun AmbientBackgroundEffect(
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
                 isAodMode = isAodMode,
-                modifier = modifier,
+                modifier = shiftedModifier,
                 isPlaying = isPlaying,
                 auraColors = auraColors,
                 externalMotionState = motionState
@@ -85,7 +201,7 @@ fun AmbientBackgroundEffect(
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
                 isAodMode = isAodMode,
-                modifier = modifier,
+                modifier = shiftedModifier,
                 isPlaying = isPlaying,
                 auraColors = auraColors,
                 externalMotionState = motionState
@@ -96,7 +212,7 @@ fun AmbientBackgroundEffect(
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
                 isAodMode = isAodMode,
-                modifier = modifier,
+                modifier = shiftedModifier,
                 isPlaying = isPlaying,
                 auraColors = auraColors,
                 externalMotionState = motionState
@@ -107,7 +223,7 @@ fun AmbientBackgroundEffect(
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
                 isAodMode = isAodMode,
-                modifier = modifier,
+                modifier = shiftedModifier,
                 isPlaying = isPlaying,
                 auraColors = auraColors,
                 externalMotionState = motionState
@@ -118,7 +234,7 @@ fun AmbientBackgroundEffect(
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
                 isAodMode = isAodMode,
-                modifier = modifier,
+                modifier = shiftedModifier,
                 isPlaying = isPlaying,
                 auraColors = auraColors,
                 externalMotionState = motionState
@@ -129,7 +245,7 @@ fun AmbientBackgroundEffect(
                 primaryColor = primaryColor,
                 secondaryColor = secondaryColor,
                 isAodMode = isAodMode,
-                modifier = modifier,
+                modifier = shiftedModifier,
                 isPlaying = isPlaying,
                 auraColors = auraColors,
                 pixelShiftOffset = pixelShiftOffset,
@@ -181,19 +297,19 @@ fun FallingCometsAmbient(
         isAodMode = isAodMode
     )
 
-    val cometCount = if (isAodMode) 5 else 9
-    val maxAlpha = if (isAodMode) 0.28f else 0.68f
-    val baseCycleSec = if (isAodMode) 15.0f else 9.0f
+    val cometCount = if (isAodMode) 7 else 9
+    val maxAlpha = if (isAodMode) 0.82f else 0.72f
+    val baseCycleSec = if (isAodMode) 11.5f else 9.0f
 
     val comets = remember(cometCount, isAodMode) {
         val rand = Random(42)
         List(cometCount) { idx ->
-            val depth = 0.55f + (idx % 3) * 0.22f
+            val depth = 0.60f + (idx % 3) * 0.22f
             CometSpec(
                 startXRatio = rand.nextFloat() * 1.15f - 0.18f,
                 cyclesPerSec = (0.72f + rand.nextFloat() * 0.42f) * depth / baseCycleSec,
-                tailLengthRatio = (0.14f + rand.nextFloat() * 0.14f) * depth,
-                headRadius = (if (isAodMode) 1.8f else 2.6f) * depth + rand.nextFloat() * 0.8f,
+                tailLengthRatio = (0.16f + rand.nextFloat() * 0.14f) * depth,
+                headRadius = (if (isAodMode) 2.6f else 2.6f) * depth + rand.nextFloat() * 0.9f,
                 angleRad = (PI.toFloat() / 5.2f) + (rand.nextFloat() * 0.14f - 0.07f),
                 phaseOffset = idx.toFloat() / cometCount.toFloat() + rand.nextFloat() * 0.06f,
                 depth = depth,
@@ -232,30 +348,48 @@ fun FallingCometsAmbient(
             if (lifecycleAlpha > 0.008f && headX in -140f..(w + 140f) && headY in -140f..(h + 140f)) {
                 val cometColor = motionState.colorAt(comet.colorIndex)
 
-                // Tapered ion tail
+                // Soft outer glowing ion wake (enabled in both normal and AOD for unmistakable clarity)
                 drawLine(
                     brush = Brush.linearGradient(
                         colors = listOf(
                             Color.Transparent,
-                            cometColor.copy(alpha = (lifecycleAlpha * 0.32f).coerceIn(0f, 1f)),
-                            Color.White.copy(alpha = (lifecycleAlpha * 0.85f).coerceIn(0f, 1f))
+                            cometColor.copy(alpha = (lifecycleAlpha * 0.34f).coerceIn(0f, 1f)),
+                            cometColor.copy(alpha = (lifecycleAlpha * 0.56f).coerceIn(0f, 1f))
                         ),
                         start = Offset(tailX, tailY),
                         end = Offset(headX, headY)
                     ),
                     start = Offset(tailX, tailY),
                     end = Offset(headX, headY),
-                    strokeWidth = (if (isAodMode) 1.4f else 2.4f) * comet.depth,
+                    strokeWidth = 7.2f * comet.depth,
+                    cap = StrokeCap.Round,
+                    blendMode = BlendMode.Screen
+                )
+
+                // Tapered bright ion tail
+                drawLine(
+                    brush = Brush.linearGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            cometColor.copy(alpha = (lifecycleAlpha * 0.58f).coerceIn(0f, 1f)),
+                            Color.White.copy(alpha = (lifecycleAlpha * 0.94f).coerceIn(0f, 1f))
+                        ),
+                        start = Offset(tailX, tailY),
+                        end = Offset(headX, headY)
+                    ),
+                    start = Offset(tailX, tailY),
+                    end = Offset(headX, headY),
+                    strokeWidth = 2.4f * comet.depth,
                     cap = StrokeCap.Round
                 )
 
                 // Soft radial outer atmospheric bloom
-                val haloRadius = comet.headRadius * (if (isAodMode) 3.0f else 4.2f)
+                val haloRadius = comet.headRadius * 4.8f
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            cometColor.copy(alpha = (lifecycleAlpha * 0.48f).coerceIn(0f, 1f)),
-                            cometColor.copy(alpha = (lifecycleAlpha * 0.14f).coerceIn(0f, 1f)),
+                            cometColor.copy(alpha = (lifecycleAlpha * 0.68f).coerceIn(0f, 1f)),
+                            cometColor.copy(alpha = (lifecycleAlpha * 0.24f).coerceIn(0f, 1f)),
                             Color.Transparent
                         ),
                         center = Offset(headX, headY),
@@ -263,12 +397,12 @@ fun FallingCometsAmbient(
                     ),
                     radius = haloRadius,
                     center = Offset(headX, headY),
-                    blendMode = if (isAodMode) BlendMode.SrcOver else BlendMode.Screen
+                    blendMode = BlendMode.Screen
                 )
 
                 // Brilliant core
                 drawCircle(
-                    color = Color.White.copy(alpha = (lifecycleAlpha * 0.95f).coerceIn(0f, 1f)),
+                    color = Color.White.copy(alpha = (lifecycleAlpha * 0.96f).coerceIn(0f, 1f)),
                     radius = comet.headRadius * (1f + pulse * 0.15f),
                     center = Offset(headX, headY)
                 )
@@ -309,17 +443,17 @@ fun FloatingBubblesAmbient(
         isAodMode = isAodMode
     )
 
-    val bubbleCount = if (isAodMode) 11 else 22
-    val maxAlpha = if (isAodMode) 0.24f else 0.54f
-    val baseCycleSec = if (isAodMode) 18.0f else 11.5f
+    val bubbleCount = if (isAodMode) 16 else 22
+    val maxAlpha = if (isAodMode) 0.72f else 0.60f
+    val baseCycleSec = if (isAodMode) 14.0f else 11.5f
 
     val bubbles = remember(bubbleCount, isAodMode) {
         val rand = Random(101)
         List(bubbleCount) { idx ->
-            val depth = 0.55f + (idx % 3) * 0.23f
+            val depth = 0.60f + (idx % 3) * 0.22f
             BubbleSpec(
                 xRatio = rand.nextFloat(),
-                radius = (if (isAodMode) 10f + rand.nextFloat() * 11f else 13f + rand.nextFloat() * 21f) * depth,
+                radius = (13f + rand.nextFloat() * 19f) * depth,
                 cyclesPerSec = (0.75f + rand.nextFloat() * 0.40f) * depth / baseCycleSec,
                 wobbleAmp = (10f + rand.nextFloat() * 16f) * depth,
                 wobbleAngularFreq = 1.1f + rand.nextFloat() * 1.1f,
@@ -354,49 +488,48 @@ fun FloatingBubblesAmbient(
                 val rimShiftColor = motionState.colorAt(b.colorIndex + 1)
                 val center = Offset(realX, rawY)
 
-                if (!isAodMode) {
-                    // Subtle optical caustic inner shading
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                mainColor.copy(alpha = (alpha * 0.08f).coerceIn(0f, 1f)),
-                                rimShiftColor.copy(alpha = (alpha * 0.22f).coerceIn(0f, 1f))
-                            ),
-                            center = center,
-                            radius = r
+                // Optical caustic inner shading (visible on OLED black in AOD too)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            mainColor.copy(alpha = (alpha * 0.16f).coerceIn(0f, 1f)),
+                            rimShiftColor.copy(alpha = (alpha * 0.34f).coerceIn(0f, 1f))
                         ),
-                        radius = r,
-                        center = center
-                    )
-                }
+                        center = center,
+                        radius = r
+                    ),
+                    radius = r,
+                    center = center,
+                    blendMode = BlendMode.Screen
+                )
 
                 // Iridescent rim stroke
                 drawCircle(
                     brush = Brush.linearGradient(
                         colors = listOf(
-                            Color.White.copy(alpha = (alpha * 0.72f).coerceIn(0f, 1f)),
-                            mainColor.copy(alpha = (alpha * 0.78f).coerceIn(0f, 1f)),
-                            rimShiftColor.copy(alpha = (alpha * 0.45f).coerceIn(0f, 1f))
+                            Color.White.copy(alpha = (alpha * 0.80f).coerceIn(0f, 1f)),
+                            mainColor.copy(alpha = (alpha * 0.88f).coerceIn(0f, 1f)),
+                            rimShiftColor.copy(alpha = (alpha * 0.62f).coerceIn(0f, 1f))
                         ),
                         start = Offset(realX - r, rawY - r),
                         end = Offset(realX + r, rawY + r)
                     ),
                     radius = r,
                     center = center,
-                    style = Stroke(width = (if (isAodMode) 1.1f else 1.7f) * b.depth)
+                    style = Stroke(width = 1.9f * b.depth)
                 )
 
                 // Curved glass specular crescent reflection
                 val arcRadius = r * 0.72f
                 drawArc(
-                    color = Color.White.copy(alpha = (alpha * 0.75f).coerceIn(0f, 1f)),
+                    color = Color.White.copy(alpha = (alpha * 0.82f).coerceIn(0f, 1f)),
                     startAngle = 205f,
                     sweepAngle = 52f,
                     useCenter = false,
                     topLeft = Offset(realX - arcRadius, rawY - arcRadius),
                     size = Size(arcRadius * 2f, arcRadius * 2f),
-                    style = Stroke(width = (if (isAodMode) 1.0f else 1.6f) * b.depth, cap = StrokeCap.Round)
+                    style = Stroke(width = 1.7f * b.depth, cap = StrokeCap.Round)
                 )
             }
         }
@@ -434,19 +567,19 @@ fun StarShowersAmbient(
         isAodMode = isAodMode
     )
 
-    val streakCount = if (isAodMode) 14 else 28
-    val maxAlpha = if (isAodMode) 0.24f else 0.52f
-    val baseCycleSec = if (isAodMode) 9.5f else 6.0f
+    val streakCount = if (isAodMode) 20 else 28
+    val maxAlpha = if (isAodMode) 0.76f else 0.58f
+    val baseCycleSec = if (isAodMode) 7.5f else 6.0f
 
     val streaks = remember(streakCount, isAodMode) {
         val rand = Random(777)
         List(streakCount) { idx ->
-            val depth = 0.55f + (idx % 3) * 0.23f
+            val depth = 0.60f + (idx % 3) * 0.22f
             StarShowerSpec(
                 xRatio = rand.nextFloat(),
                 cyclesPerSec = (0.75f + rand.nextFloat() * 0.42f) * depth / baseCycleSec,
-                lengthRatio = (0.05f + rand.nextFloat() * 0.08f) * depth,
-                strokeWidth = (if (isAodMode) 1.0f else 1.5f) * depth,
+                lengthRatio = (0.06f + rand.nextFloat() * 0.08f) * depth,
+                strokeWidth = 1.7f * depth,
                 phaseOffset = idx.toFloat() / streakCount.toFloat() + rand.nextFloat() * 0.04f,
                 depth = depth,
                 colorIndex = idx
@@ -482,8 +615,24 @@ fun StarShowersAmbient(
                     brush = Brush.verticalGradient(
                         colors = listOf(
                             Color.Transparent,
-                            streakColor.copy(alpha = (alpha * 0.48f).coerceIn(0f, 1f)),
-                            Color.White.copy(alpha = (alpha * 0.90f).coerceIn(0f, 1f))
+                            streakColor.copy(alpha = (alpha * 0.42f).coerceIn(0f, 1f)),
+                            streakColor.copy(alpha = (alpha * 0.62f).coerceIn(0f, 1f))
+                        ),
+                        startY = startY,
+                        endY = endY
+                    ),
+                    start = Offset(startX, startY),
+                    end = Offset(endX, endY),
+                    strokeWidth = s.strokeWidth * 3.0f,
+                    cap = StrokeCap.Round,
+                    blendMode = BlendMode.Screen
+                )
+                drawLine(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            streakColor.copy(alpha = (alpha * 0.66f).coerceIn(0f, 1f)),
+                            Color.White.copy(alpha = (alpha * 0.94f).coerceIn(0f, 1f))
                         ),
                         startY = startY,
                         endY = endY
@@ -494,11 +643,20 @@ fun StarShowersAmbient(
                     cap = StrokeCap.Round
                 )
 
-                if (!isAodMode && s.depth > 0.9f) {
+                if (s.depth > 0.78f) {
                     drawCircle(
-                        color = Color.White.copy(alpha = (alpha * 0.65f).coerceIn(0f, 1f)),
-                        radius = s.strokeWidth * 1.35f,
-                        center = Offset(endX, endY)
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = (alpha * 0.78f).coerceIn(0f, 1f)),
+                                streakColor.copy(alpha = (alpha * 0.40f).coerceIn(0f, 1f)),
+                                Color.Transparent
+                            ),
+                            center = Offset(endX, endY),
+                            radius = s.strokeWidth * 3.4f
+                        ),
+                        radius = s.strokeWidth * 3.4f,
+                        center = Offset(endX, endY),
+                        blendMode = BlendMode.Screen
                     )
                 }
             }
@@ -507,7 +665,8 @@ fun StarShowersAmbient(
 }
 
 // ---------------------------------------------------------------------------
-// PRESET 4: PULSE (Concentric Acoustic Ripples + Lyric-Change Surge)
+// PRESET 4: VELVET ACOUSTIC AURA (Soft Dual-Nebula Glow + Perimeter Motes)
+// Legacy "Pulse" name also maps here cleanly without harsh concentric wire rings.
 // ---------------------------------------------------------------------------
 @Composable
 fun PulseVisualizerAmbient(
@@ -528,102 +687,106 @@ fun PulseVisualizerAmbient(
         isAodMode = isAodMode
     )
 
-    val maxAlphaScale = if (isAodMode) 0.18f else 0.46f
-    val ringCount = if (isAodMode) 3 else 4
-    val cyclePeriodSec = if (isAodMode) 7.6f else 4.8f
+    val maxAlphaScale = if (isAodMode) 0.82f else 0.56f
+    val moteCount = if (isAodMode) 15 else 18
+    val motes = remember(moteCount) {
+        val rand = Random(4242)
+        List(moteCount) { idx ->
+            val edgeBand = if (idx % 2 == 0) 0.08f + rand.nextFloat() * 0.18f else 0.74f + rand.nextFloat() * 0.18f
+            Pair(
+                Offset(rand.nextFloat() * 0.88f + 0.06f, edgeBand),
+                1.9f + rand.nextFloat() * 2.5f
+            )
+        }
+    }
 
     Canvas(modifier = modifier.fillMaxSize()) {
         val w = size.width
         val h = size.height
         if (w <= 0f || h <= 0f) return@Canvas
-        val maxDimension = sqrt(w * w + h * h) / 2f
+        val minDim = minOf(w, h)
         val t = motionState.clockSeconds.value
         val energy = motionState.energyScale.value
         val pulse = motionState.linePulse.value
 
-        val orbitPhase = phaseFromSeconds(t, 18f)
-        val driftPhase = phaseFromSeconds(t, 14f)
-        val breath = 0.93f + 0.07f * sin(phaseFromSeconds(t, 3.6f))
+        val orbit1 = phaseFromSeconds(t, if (isAodMode) 20f else 16f)
+        val orbit2 = phaseFromSeconds(t, if (isAodMode) 24f else 20f)
+        val breath = 0.94f + 0.06f * sin(phaseFromSeconds(t, 4.4f))
 
-        val centerDriftX = if (isAodMode) sin(driftPhase) * 14f + pixelShiftOffset.x * 0.5f else sin(driftPhase) * 8f
-        val centerDriftY = if (isAodMode) cos(driftPhase * 0.5f) * 10f + pixelShiftOffset.y * 0.5f else cos(driftPhase) * 6f
-        val focalCenter = Offset(w * 0.5f + centerDriftX, h * 0.48f + centerDriftY)
+        val c0 = motionState.colorAt(0)
+        val c1 = motionState.colorAt(1)
+        val c2 = motionState.colorAt(2)
 
-        if (!isAodMode) {
-            val coreBloomRadius = (maxDimension * 0.58f * breath * (1f + pulse * 0.08f)).coerceAtLeast(1f)
-            val bloom0 = motionState.colorAt(0)
-            val bloom1 = motionState.colorAt(1)
+        // Orb 1: Luminous upper nebula cloud
+        val orb1Center = Offset(
+            w * 0.28f + sin(orbit1) * (w * 0.14f),
+            h * 0.24f + cos(orbit2 * 0.8f) * (h * 0.08f)
+        )
+        val orb1Radius = (minDim * 0.76f * breath * (1f + pulse * 0.08f)).coerceAtLeast(1f)
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    c0.copy(alpha = (0.58f * maxAlphaScale * energy * (1f + pulse * 0.24f)).coerceIn(0f, 0.56f)),
+                    c2.copy(alpha = (0.28f * maxAlphaScale * energy).coerceIn(0f, 0.34f)),
+                    Color.Transparent
+                ),
+                center = orb1Center,
+                radius = orb1Radius
+            ),
+            radius = orb1Radius,
+            center = orb1Center,
+            blendMode = BlendMode.Screen
+        )
+
+        // Orb 2: Counter-orbiting lower nebula veil
+        val orb2Center = Offset(
+            w * 0.72f + cos(orbit2) * (w * 0.14f),
+            h * 0.76f + sin(orbit1 * 0.9f) * (h * 0.08f)
+        )
+        val orb2Radius = (minDim * 0.72f * breath * (1f + pulse * 0.06f)).coerceAtLeast(1f)
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    c1.copy(alpha = (0.54f * maxAlphaScale * energy * (1f + pulse * 0.20f)).coerceIn(0f, 0.52f)),
+                    c0.copy(alpha = (0.24f * maxAlphaScale * energy).coerceIn(0f, 0.30f)),
+                    Color.Transparent
+                ),
+                center = orb2Center,
+                radius = orb2Radius
+            ),
+            radius = orb2Radius,
+            center = orb2Center,
+            blendMode = BlendMode.Screen
+        )
+
+        // Glowing perimeter acoustic dust motes (top & bottom fringes, leaving center lyrics clean)
+        motes.forEachIndexed { i, (posRatio, radius) ->
+            val driftX = sin(t * 0.55f + i * 1.1f) * 14f
+            val driftY = cos(t * 0.45f + i * 0.9f) * 8f
+            val px = (w * posRatio.x + driftX).coerceIn(6f, w - 6f)
+            val py = (h * posRatio.y + driftY).coerceIn(6f, h - 6f)
+            val twinkle = 0.55f + 0.45f * ((sin(t * 1.6f + i * 1.7f) + 1f) * 0.5f)
+            val moteAlpha = (twinkle * maxAlphaScale * 0.90f * energy * (1f + pulse * 0.28f)).coerceIn(0f, 0.88f)
+            val moteColor = motionState.colorAt(i)
+            val haloR = radius * 3.4f
+
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        bloom0.copy(alpha = (0.18f * maxAlphaScale * energy * (1f + pulse * 0.35f)).coerceIn(0f, 1f)),
-                        bloom1.copy(alpha = (0.09f * maxAlphaScale * energy).coerceIn(0f, 1f)),
+                        moteColor.copy(alpha = (moteAlpha * 0.72f).coerceIn(0f, 1f)),
                         Color.Transparent
                     ),
-                    center = focalCenter,
-                    radius = coreBloomRadius
+                    center = Offset(px, py),
+                    radius = haloR
                 ),
-                radius = coreBloomRadius,
-                center = focalCenter,
+                radius = haloR,
+                center = Offset(px, py),
                 blendMode = BlendMode.Screen
             )
-        }
-
-        val phaseFraction = t / cyclePeriodSec
-        for (i in 0 until ringCount) {
-            val ringProgress = (phaseFraction + (i.toFloat() / ringCount)) % 1f
-            val ringRadius = (maxDimension * ringProgress * breath).coerceAtLeast(10f)
-
-            val env = sin(ringProgress * PI.toFloat()).coerceIn(0f, 1f)
-            val ringAlpha = (env * maxAlphaScale * energy).coerceIn(0.01f, 0.52f)
-            val strokeWidth = if (isAodMode) 1.15f else (2.2f * (1f - ringProgress * 0.45f))
-            val ringColor = motionState.colorAt(i)
-
             drawCircle(
-                color = ringColor.copy(alpha = ringAlpha),
-                radius = ringRadius,
-                center = focalCenter,
-                style = Stroke(width = strokeWidth)
-            )
-
-            if (!isAodMode || i == 1) {
-                val nodeAngle = orbitPhase * (if (i % 2 == 0) 1f else -1.15f) + (i * 1.57f)
-                val nodeX = focalCenter.x + cos(nodeAngle) * ringRadius
-                val nodeY = focalCenter.y + sin(nodeAngle) * ringRadius
-
-                if (nodeX in 0f..w && nodeY in 0f..h) {
-                    val nodeRadius = (if (isAodMode) 2.2f else 4.2f) * (1f + pulse * 0.25f)
-                    drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                ringColor.copy(alpha = (ringAlpha * 0.65f).coerceIn(0f, 1f)),
-                                Color.Transparent
-                            ),
-                            center = Offset(nodeX, nodeY),
-                            radius = nodeRadius * 2.8f
-                        ),
-                        radius = nodeRadius * 2.8f,
-                        center = Offset(nodeX, nodeY)
-                    )
-                    drawCircle(
-                        color = Color.White.copy(alpha = (ringAlpha * 0.92f).coerceIn(0f, 1f)),
-                        radius = nodeRadius,
-                        center = Offset(nodeX, nodeY)
-                    )
-                }
-            }
-        }
-
-        // Extra lyric-line transition shockwave ripple
-        if (pulse > 0.02f) {
-            val surgeProgress = 1f - pulse
-            val surgeRadius = (maxDimension * (0.18f + surgeProgress * 0.72f)).coerceAtLeast(12f)
-            val surgeAlpha = (pulse * maxAlphaScale * (if (isAodMode) 0.55f else 0.85f)).coerceIn(0f, 0.55f)
-            drawCircle(
-                color = motionState.colorAt(2).copy(alpha = surgeAlpha),
-                radius = surgeRadius,
-                center = focalCenter,
-                style = Stroke(width = if (isAodMode) 1.3f else 2.6f)
+                color = Color.White.copy(alpha = (moteAlpha * 0.92f).coerceIn(0f, 1f)),
+                radius = radius * (1f + pulse * 0.16f),
+                center = Offset(px, py)
             )
         }
     }
@@ -650,7 +813,7 @@ fun HarmonicWaveVisualizerAmbient(
         isAodMode = isAodMode
     )
 
-    val maxAlpha = if (isAodMode) 0.13f else 0.30f
+    val maxAlpha = if (isAodMode) 0.54f else 0.42f
 
     Canvas(modifier = modifier.fillMaxSize()) {
         val w = size.width
@@ -661,12 +824,12 @@ fun HarmonicWaveVisualizerAmbient(
         val energy = motionState.energyScale.value
         val pulse = motionState.linePulse.value
 
-        val phase1 = phaseFromSeconds(t, if (isAodMode) 22f else 12f)
-        val phase2 = phaseFromSeconds(t, if (isAodMode) 17f else 9f)
+        val phase1 = phaseFromSeconds(t, if (isAodMode) 16f else 12f)
+        val phase2 = phaseFromSeconds(t, if (isAodMode) 12f else 9f)
         val ampBreath = (0.90f + 0.16f * sin(phaseFromSeconds(t, 4.2f))) * (1f + pulse * 0.18f)
 
         val segments = 24
-        val ribbonCount = if (isAodMode) 2 else 3
+        val ribbonCount = 3
         val yFractions = floatArrayOf(0.38f, 0.62f, 0.50f)
 
         for (rIdx in 0 until ribbonCount) {
@@ -706,34 +869,45 @@ fun HarmonicWaveVisualizerAmbient(
             curtainPath.lineTo(0f, yBase + 130f)
             curtainPath.close()
 
-            if (!isAodMode) {
-                drawPath(
-                    path = curtainPath,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            cMain.copy(alpha = (maxAlpha * 0.75f * energy).coerceIn(0f, 1f)),
-                            cSec.copy(alpha = (maxAlpha * 0.35f * energy).coerceIn(0f, 1f)),
-                            Color.Transparent
-                        ),
-                        startY = yBase - 60f,
-                        endY = yBase + 130f
+            drawPath(
+                path = curtainPath,
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        cMain.copy(alpha = (maxAlpha * 0.62f * energy).coerceIn(0f, 0.44f)),
+                        cSec.copy(alpha = (maxAlpha * 0.34f * energy).coerceIn(0f, 0.28f)),
+                        Color.Transparent
                     ),
-                    blendMode = BlendMode.Screen
-                )
-            }
+                    startY = yBase - 60f,
+                    endY = yBase + 130f
+                ),
+                blendMode = BlendMode.Screen
+            )
+            drawPath(
+                path = crestPath,
+                brush = Brush.horizontalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        cMain.copy(alpha = (maxAlpha * 0.68f * energy).coerceIn(0f, 0.55f)),
+                        cSec.copy(alpha = (maxAlpha * 0.58f * energy).coerceIn(0f, 0.48f)),
+                        Color.Transparent
+                    )
+                ),
+                style = Stroke(width = 9.0f, cap = StrokeCap.Round),
+                blendMode = BlendMode.Screen
+            )
 
             drawPath(
                 path = crestPath,
                 brush = Brush.horizontalGradient(
                     colors = listOf(
                         Color.Transparent,
-                        cMain.copy(alpha = (maxAlpha * (if (isAodMode) 1.0f else 1.45f) * energy * (1f + pulse * 0.25f)).coerceIn(0f, 1f)),
-                        cSec.copy(alpha = (maxAlpha * (if (isAodMode) 0.85f else 1.35f) * energy).coerceIn(0f, 1f)),
+                        cMain.copy(alpha = (maxAlpha * 1.55f * energy * (1f + pulse * 0.25f)).coerceIn(0f, 0.92f)),
+                        cSec.copy(alpha = (maxAlpha * 1.45f * energy).coerceIn(0f, 0.88f)),
                         Color.Transparent
                     )
                 ),
-                style = Stroke(width = if (isAodMode) 1.25f else 2.2f, cap = StrokeCap.Round)
+                style = Stroke(width = 2.6f, cap = StrokeCap.Round)
             )
         }
     }
@@ -772,22 +946,22 @@ fun ParticlesConstellationAmbient(
         isAodMode = isAodMode
     )
 
-    val maxAlphaScale = if (isAodMode) 0.22f else 0.56f
-    val particleCount = if (isAodMode) 14 else 28
-    val proximityThreshold = if (isAodMode) 115f else 150f
-    val baseCycleSec = if (isAodMode) 30f else 20f
+    val maxAlphaScale = if (isAodMode) 0.86f else 0.68f
+    val particleCount = if (isAodMode) 22 else 28
+    val proximityThreshold = if (isAodMode) 145f else 155f
+    val baseCycleSec = if (isAodMode) 24f else 20f
 
     val nodes = remember(particleCount, isAodMode) {
         val rand = Random(2026)
         List(particleCount) { idx ->
-            val depth = 0.6f + (idx % 3) * 0.2f
+            val depth = 0.62f + (idx % 3) * 0.20f
             ConstellationNode(
                 initialXRatio = rand.nextFloat(),
                 initialYRatio = rand.nextFloat(),
                 cyclesPerSec = (0.45f + rand.nextFloat() * 0.35f) * depth / baseCycleSec,
                 driftAngle = rand.nextFloat() * 2f * PI.toFloat(),
-                radius = (if (isAodMode) 1.4f + rand.nextFloat() * 1.8f else 2.0f + rand.nextFloat() * 3.0f) * depth,
-                baseAlpha = 0.28f + rand.nextFloat() * 0.35f,
+                radius = (2.1f + rand.nextFloat() * 2.8f) * depth,
+                baseAlpha = 0.45f + rand.nextFloat() * 0.40f,
                 colorIndex = idx,
                 twinkleAngularFreq = 1.8f + rand.nextFloat() * 2.6f,
                 depth = depth
@@ -817,15 +991,15 @@ fun ParticlesConstellationAmbient(
 
             val twinkle = (sin(t * node.twinkleAngularFreq + node.initialXRatio * 15f) + 1f) * 0.5f
             val edgeEnv = smoothEdgeEnvelope(yProgress, 0.10f, 0.90f)
-            val alpha = (node.baseAlpha * (0.62f + twinkle * 0.38f) * edgeEnv * maxAlphaScale * energy * (1f + pulse * 0.22f))
-                .coerceIn(0f, 0.85f)
+            val alpha = (node.baseAlpha * (0.65f + twinkle * 0.35f) * edgeEnv * maxAlphaScale * energy * (1f + pulse * 0.22f))
+                .coerceIn(0f, 0.92f)
 
             positions.add(Offset(realX, realY))
             alphas[i] = alpha
             colors.add(motionState.colorAt(node.colorIndex))
         }
 
-        val maxPairs = if (isAodMode) 18 else 42
+        val maxPairs = if (isAodMode) 30 else 42
         var pairsDrawn = 0
         for (i in 0 until positions.size) {
             val p1 = positions[i]
@@ -839,14 +1013,14 @@ fun ParticlesConstellationAmbient(
                 if (dist < proximityThreshold && pairsDrawn < maxPairs) {
                     val ratio = (1f - dist / proximityThreshold).coerceIn(0f, 1f)
                     val smoothRatio = ratio * ratio * (3f - 2f * ratio)
-                    val filamentAlpha = (smoothRatio * 0.26f * maxAlphaScale * energy * (1f + pulse * 0.2f))
-                        .coerceIn(0f, 0.28f)
-                    if (filamentAlpha > 0.008f) {
+                    val filamentAlpha = (smoothRatio * 0.48f * maxAlphaScale * energy * (1f + pulse * 0.2f))
+                        .coerceIn(0f, 0.50f)
+                    if (filamentAlpha > 0.01f) {
                         drawLine(
                             color = colors[i].copy(alpha = filamentAlpha),
                             start = p1,
                             end = p2,
-                            strokeWidth = if (isAodMode) 0.85f else 1.25f
+                            strokeWidth = 1.3f
                         )
                         pairsDrawn++
                     }
@@ -857,14 +1031,14 @@ fun ParticlesConstellationAmbient(
         nodes.forEachIndexed { i, node ->
             val pos = positions[i]
             val alpha = alphas[i]
-            if (alpha <= 0.008f) return@forEachIndexed
+            if (alpha <= 0.01f) return@forEachIndexed
             val color = colors[i]
-            val haloRadius = node.radius * 3.0f
+            val haloRadius = node.radius * 3.4f
 
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        color.copy(alpha = (alpha * 0.42f).coerceIn(0f, 1f)),
+                        color.copy(alpha = (alpha * 0.68f).coerceIn(0f, 1f)),
                         Color.Transparent
                     ),
                     center = pos,
@@ -872,10 +1046,10 @@ fun ParticlesConstellationAmbient(
                 ),
                 radius = haloRadius,
                 center = pos,
-                blendMode = if (isAodMode) BlendMode.SrcOver else BlendMode.Screen
+                blendMode = BlendMode.Screen
             )
             drawCircle(
-                color = Color.White.copy(alpha = (alpha * 0.92f).coerceIn(0f, 1f)),
+                color = Color.White.copy(alpha = (alpha * 0.94f).coerceIn(0f, 1f)),
                 radius = node.radius * (1f + pulse * 0.14f),
                 center = pos
             )
@@ -915,18 +1089,18 @@ fun StarEmbersAmbient(
         isAodMode = isAodMode
     )
 
-    val emberCount = if (isAodMode) 16 else 34
-    val maxAlpha = if (isAodMode) 0.25f else 0.62f
-    val baseCycleSec = if (isAodMode) 18f else 11.5f
+    val emberCount = if (isAodMode) 26 else 34
+    val maxAlpha = if (isAodMode) 0.82f else 0.68f
+    val baseCycleSec = if (isAodMode) 14f else 11.5f
 
     val embers = remember(emberCount, isAodMode) {
         val rand = Random(999)
         List(emberCount) { idx ->
-            val depth = 0.55f + (idx % 3) * 0.23f
+            val depth = 0.60f + (idx % 3) * 0.22f
             EmberSpec(
                 xRatio = rand.nextFloat(),
                 cyclesPerSec = (0.70f + rand.nextFloat() * 0.42f) * depth / baseCycleSec,
-                radius = (if (isAodMode) 1.3f + rand.nextFloat() * 1.6f else 1.8f + rand.nextFloat() * 2.8f) * depth,
+                radius = (2.0f + rand.nextFloat() * 2.6f) * depth,
                 swayAmp = (8f + rand.nextFloat() * 14f) * depth,
                 phaseOffset = idx.toFloat() / emberCount.toFloat() + rand.nextFloat() * 0.03f,
                 depth = depth,
@@ -957,14 +1131,15 @@ fun StarEmbersAmbient(
                 maxAlpha * energy * shimmer * (1f + pulse * 0.22f)
 
             if (alpha > 0.008f && rawY in -20f..(h + 20f)) {
-                val emberColor = if (emb.isGold) Color(0xFFFFB300) else motionState.colorAt(emb.colorIndex)
-                val haloRadius = emb.radius * 3.0f
+                // Strictly use the active user-selected or album-synced color palette
+                val emberColor = motionState.colorAt(emb.colorIndex)
+                val haloRadius = emb.radius * 3.6f
 
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            emberColor.copy(alpha = (alpha * 0.52f).coerceIn(0f, 1f)),
-                            emberColor.copy(alpha = (alpha * 0.15f).coerceIn(0f, 1f)),
+                            emberColor.copy(alpha = (alpha * 0.72f).coerceIn(0f, 1f)),
+                            emberColor.copy(alpha = (alpha * 0.28f).coerceIn(0f, 1f)),
                             Color.Transparent
                         ),
                         center = Offset(realX, rawY),
@@ -972,10 +1147,10 @@ fun StarEmbersAmbient(
                     ),
                     radius = haloRadius,
                     center = Offset(realX, rawY),
-                    blendMode = if (isAodMode) BlendMode.SrcOver else BlendMode.Screen
+                    blendMode = BlendMode.Screen
                 )
                 drawCircle(
-                    color = Color.White.copy(alpha = (alpha * 0.92f).coerceIn(0f, 1f)),
+                    color = Color.White.copy(alpha = (alpha * 0.94f).coerceIn(0f, 1f)),
                     radius = emb.radius * (1f + pulse * 0.14f),
                     center = Offset(realX, rawY)
                 )

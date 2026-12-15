@@ -108,17 +108,25 @@ class LyricsSyncRepository(private val dao: LyricsDao) {
             Log.w(TAG, "Favorite lookup skipped: ${e.message}")
         }
 
-        // 2. Check Cached Lyrics Room table
+        // 2. Check Cached Lyrics Room table (with automatic self-healing eviction on corrupt rows)
         try {
             val cached = dao.getCachedLyrics(songKey)
-            if (cached != null && cached.timedLyricsRaw.isNotBlank()) {
+            if (cached != null) {
                 val decoded = deserializeCachedLyrics(cached.timedLyricsRaw)
                 if (decoded.isNotEmpty()) {
                     return@withContext decoded.map { SyncedLyricLine.enrichTimedLine(it, useNativeScript) }
+                } else {
+                    // Self-heal: evict empty or corrupted cache entry so it never persists
+                    try {
+                        dao.deleteCachedLyrics(songKey)
+                    } catch (_: Throwable) {}
                 }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Cache lookup skipped: ${e.message}")
+            try {
+                dao.deleteCachedLyrics(songKey)
+            } catch (_: Throwable) {}
         }
 
         // 3. Check built-in multi-script reference catalog
@@ -139,19 +147,16 @@ class LyricsSyncRepository(private val dao: LyricsDao) {
             return@withContext enriched
         }
 
-        // 5. Intelligent AI fallback: if Gemini API Key is configured in secrets, generate synchronized lyrics
-        val apiKey = try { com.example.BuildConfig.GEMINI_API_KEY } catch (_: Throwable) { "" }
-        if (apiKey.isNotBlank() && apiKey != "MY_GEMINI_API_KEY") {
-            try {
-                val geminiLines = com.example.api.GeminiClient.fetchLyricsFromGemini(artist, title, apiKey)
-                if (geminiLines.isNotEmpty()) {
-                    val enriched = geminiLines.map { SyncedLyricLine.enrichTimedLine(it, useNativeScript) }
-                    cacheLyricsLocally(songKey, artist, title, enriched)
-                    return@withContext enriched
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Gemini fallback failed: ${e.message}")
+        // 5. Relaxed free public candidate search fallback (zero AI tokens used)
+        try {
+            val fallbackLines = com.example.api.GeminiClient.fetchLyricsFromGemini(artist, title)
+            if (fallbackLines.isNotEmpty()) {
+                val enriched = fallbackLines.map { SyncedLyricLine.enrichTimedLine(it, useNativeScript) }
+                cacheLyricsLocally(songKey, artist, title, enriched)
+                return@withContext enriched
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "Relaxed candidate search fallback failed: ${e.message}")
         }
 
         emptyList()
@@ -313,9 +318,8 @@ class LyricsSyncRepository(private val dao: LyricsDao) {
         lines: List<TimedLine>
     ) {
         try {
-            val serialized = lines.joinToString("\n") {
-                "${it.timeMs}|${it.text}|${it.translation}|${it.romanization}|${it.durationMs}|${it.meaning}|${it.nativeText}"
-            }
+            val serialized = LyricsCodec.serialize(lines)
+            if (serialized.isBlank()) return
             // Enforce 7-day short retention policy: prune old cache entries older than 7 days
             val retentionExpiryMs = System.currentTimeMillis() - 7L * 24 * 60 * 60 * 1000L
             dao.pruneOldCachedLyrics(retentionExpiryMs)
@@ -334,32 +338,6 @@ class LyricsSyncRepository(private val dao: LyricsDao) {
     }
 
     private fun deserializeCachedLyrics(raw: String): List<TimedLine> {
-        val list = ArrayList<TimedLine>()
-        for (line in raw.lineSequence()) {
-            if (line.isBlank()) continue
-            val parts = line.split("|")
-            if (parts.size >= 2) {
-                val timeMs = parts[0].toLongOrNull() ?: 0L
-                val text = parts[1]
-                val translation = parts.getOrNull(2).orEmpty()
-                val romanization = parts.getOrNull(3).orEmpty()
-                val durationMs = parts.getOrNull(4)?.toLongOrNull() ?: 0L
-                val meaning = parts.getOrNull(5).orEmpty()
-                val nativeText = parts.getOrNull(6)?.ifBlank { text } ?: text
-                list.add(
-                    TimedLine(
-                        timeMs = timeMs,
-                        text = text,
-                        translation = translation,
-                        romanization = romanization,
-                        durationMs = durationMs,
-                        meaning = meaning,
-                        nativeText = nativeText
-                    )
-                )
-            }
-        }
-        list.sortBy { it.timeMs }
-        return list
+        return LyricsCodec.deserialize(raw)
     }
 }

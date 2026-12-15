@@ -1,28 +1,12 @@
 # ==============================================================================
-# Ultra-High Security Anti-Decompilation & Binary Hardening Configuration
+# Release R8 / ProGuard Configuration (Play Store Production Safe)
 # ==============================================================================
 
-# Obfuscate and repackage all internal application classes into single root namespace 'a'
--repackageclasses 'a'
+# Preserve stack trace readability via Play Console mapping files while scrubbing paths
+-renamesourcefileattribute SourceFile
+-keepattributes SourceFile,LineNumberTable
 
-# Overload method and field names aggressively with conflicting types.
-# This produces valid DEX bytecode that violates Java source grammar, causing
-# decompilers (JADX, CFR, Fernflower, Bytecode Viewer) to throw AST parse errors,
-# emit "Decompilation failed", or generate uncompilable/corrupted source files.
--overloadaggressively
-
-# Allow access modification to flatten and merge internal scopes
--allowaccessmodification
-
-# Completely eradicate original source file names, line numbers, local variables,
-# and parameter metadata so decompiled classes have no symbols or traceback info.
--renamesourcefileattribute ""
--keepattributes !SourceFile,!LineNumberTable,!LocalVariableTable,!LocalVariableTypeTable,!MethodParameters,!Deprecated
-
-# Enable multi-pass optimization
--optimizationpasses 5
-
-# Strip all logging and debug strings in release builds
+# Strip verbose/debug logging in release builds
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);
     public static int v(...);
@@ -30,7 +14,7 @@
 }
 
 # ------------------------------------------------------------------------------
-# Framework & Runtime Keep Rules (ensures 100% stable execution)
+# Framework & Runtime Keep Rules (ensures 100% stable execution under R8)
 # ------------------------------------------------------------------------------
 
 # Android Manifest components
@@ -39,6 +23,10 @@
 -keep public class * extends android.content.BroadcastReceiver
 -keep public class * extends android.service.dreams.DreamService
 -keep public class * extends android.app.Application
+
+# Kotlin metadata & reflection essentials
+-keep class kotlin.Metadata { *; }
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,AnnotationDefault,Exceptions
 
 # Room Persistence Library rules
 -keep class * extends androidx.room.RoomDatabase
@@ -59,13 +47,44 @@
     public static final com.example.security.AesGcmEndpointVault INSTANCE;
     public java.lang.String unseal(...);
     public java.lang.String getDemoCover(...);
-    public java.lang.String getAdScriptUrl(...);
     public java.lang.String resolveLegalDisplaySource(...);
 }
 
-# Keep Data Models for JSON deserialization
--keepclassmembers class com.example.data.** { *; }
--keepclassmembers class com.example.api.** { *; }
+# Keep Data Models, Annotations & Firestore/Moshi entities for runtime deserialization
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep *;
+}
+-keep class com.example.firebase.UserAccount { *; }
+-keep class com.example.data.** { *; }
+-keep class com.example.api.** { *; }
+-keep class com.example.firebase.** { *; }
+
+# Firebase Firestore, Auth & App Check
+-keep class com.google.firebase.appcheck.** { *; }
+-dontwarn com.google.firebase.appcheck.debug.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**
+
+# Android Credential Manager & Google Identity Services
+-keep class androidx.credentials.** { *; }
+-keep class com.google.android.libraries.identity.googleid.** { *; }
+-dontwarn androidx.credentials.**
+
+# Moshi, Retrofit & Coroutines serialization support
+-keepclassmembers class * {
+    @com.squareup.moshi.Json <fields>;
+}
+-keep @com.squareup.moshi.JsonClass class * { *; }
+-keep class *JsonAdapter {
+    public <init>(com.squareup.moshi.Moshi);
+    public <init>(com.squareup.moshi.Moshi, java.lang.reflect.Type[]);
+}
+-keepclassmembers,allowshrinking,allowobfuscation interface * {
+    @retrofit2.http.* <methods>;
+}
+-dontwarn retrofit2.**
+-dontwarn org.codehaus.mojo.animal_snuff.IgnoreJRERequirement
 
 # OkHttp & Okio keep rules
 -dontwarn okhttp3.**

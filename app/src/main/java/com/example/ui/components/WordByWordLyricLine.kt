@@ -55,11 +55,22 @@ fun WordByWordLyricLine(
     isAllCaps: Boolean = false,
     showTranslation: Boolean = false,
     showMeaning: Boolean = false,
-    showInlineAnnotations: Boolean = false
+    showInlineAnnotations: Boolean = false,
+    textBrightnessMultiplier: Float = 1.0f,
+    disableGlowShadow: Boolean = false
 ) {
     val formattedText = remember(displayText, isAllCaps) {
         if (isAllCaps) displayText.uppercase(Locale.getDefault()) else displayText
     }
+
+    val scaleBrightness = { color: Color ->
+        com.example.service.SystemAodSyncManager.scaleOledTextBrightness(color, textBrightnessMultiplier)
+    }
+    val effectiveWhite = remember(textBrightnessMultiplier) { scaleBrightness(Color.White) }
+    val effectivePrimary = remember(primaryColor, textBrightnessMultiplier) { scaleBrightness(primaryColor) }
+    val effectiveSecondary = remember(secondaryColor, textBrightnessMultiplier) { scaleBrightness(secondaryColor) }
+    val allowGlow = !disableGlowShadow && textBrightnessMultiplier >= 0.99f
+    val effectiveShadow = if (allowGlow) shadow else null
 
     val hasEnhancedWordSync = line.words.isNotEmpty()
 
@@ -74,13 +85,13 @@ fun WordByWordLyricLine(
         if (!isActive || !isWordSyncEnabled || formattedText.isBlank()) {
             Text(
                 text = formattedText,
-                color = if (isActive) Color.White else secondaryColor.copy(alpha = 0.65f),
+                color = if (isActive) effectiveWhite else effectiveSecondary.copy(alpha = 0.65f),
                 fontSize = fontSize,
                 fontWeight = fontWeight,
                 fontFamily = fontFamily,
                 lineHeight = lineHeight,
                 textAlign = textAlign,
-                style = TextStyle(shadow = shadow)
+                style = TextStyle(shadow = effectiveShadow)
             )
         } else {
             // Fluidic smooth color sweep fill with bold character transition
@@ -96,7 +107,15 @@ fun WordByWordLyricLine(
                 else -> FontWeight.Light
             }
 
-            val annotatedString = remember(words, currentProgressMs, primaryColor, isAllCaps, fontWeight) {
+            val annotatedString = remember(
+                words,
+                currentProgressMs,
+                effectivePrimary,
+                effectiveWhite,
+                allowGlow,
+                isAllCaps,
+                fontWeight
+            ) {
                 buildAnnotatedString {
                     words.forEachIndexed { index, tw ->
                         val isPast = currentProgressMs >= tw.endMs
@@ -108,9 +127,9 @@ fun WordByWordLyricLine(
                             isPast -> {
                                 withStyle(
                                     SpanStyle(
-                                        color = Color.White,
+                                        color = effectiveWhite,
                                         fontWeight = sungWeight,
-                                        shadow = Shadow(color = primaryColor.copy(alpha = 0.25f), blurRadius = 2f)
+                                        shadow = if (allowGlow) Shadow(color = effectivePrimary.copy(alpha = 0.25f), blurRadius = 2f) else null
                                     )
                                 ) {
                                     append(wordStr)
@@ -126,9 +145,9 @@ fun WordByWordLyricLine(
                                         // Sung characters in active word transition to bright white with primary aura
                                         withStyle(
                                             SpanStyle(
-                                                color = Color.White,
+                                                color = effectiveWhite,
                                                 fontWeight = activeCharWeight,
-                                                shadow = Shadow(color = primaryColor.copy(alpha = 0.85f), blurRadius = 8f)
+                                                shadow = if (allowGlow) Shadow(color = effectivePrimary.copy(alpha = 0.85f), blurRadius = 8f) else null
                                             )
                                         ) {
                                             append(wordStr.substring(0, sungChars))
@@ -138,9 +157,9 @@ fun WordByWordLyricLine(
                                         // Active sweeping character
                                         withStyle(
                                             SpanStyle(
-                                                color = primaryColor,
+                                                color = effectivePrimary,
                                                 fontWeight = activeCharWeight,
-                                                shadow = Shadow(color = primaryColor, blurRadius = 10f)
+                                                shadow = if (allowGlow) Shadow(color = effectivePrimary, blurRadius = 10f) else null
                                             )
                                         ) {
                                             append(wordStr.substring(sungChars, sungChars + 1))
@@ -149,9 +168,9 @@ fun WordByWordLyricLine(
                                             // Remaining characters in active word
                                             withStyle(
                                                 SpanStyle(
-                                                    color = primaryColor.copy(alpha = 0.70f),
+                                                    color = effectivePrimary.copy(alpha = 0.70f),
                                                     fontWeight = sungWeight,
-                                                    shadow = Shadow(color = primaryColor.copy(alpha = 0.40f), blurRadius = 4f)
+                                                    shadow = if (allowGlow) Shadow(color = effectivePrimary.copy(alpha = 0.40f), blurRadius = 4f) else null
                                                 )
                                             ) {
                                                 append(wordStr.substring(sungChars + 1))
@@ -161,9 +180,9 @@ fun WordByWordLyricLine(
                                 } else {
                                     withStyle(
                                         SpanStyle(
-                                            color = primaryColor,
+                                            color = effectivePrimary,
                                             fontWeight = activeCharWeight,
-                                            shadow = Shadow(color = primaryColor, blurRadius = 8f)
+                                            shadow = if (allowGlow) Shadow(color = effectivePrimary, blurRadius = 8f) else null
                                         )
                                     ) {
                                         append(wordStr)
@@ -173,7 +192,7 @@ fun WordByWordLyricLine(
                             else -> {
                                 withStyle(
                                     SpanStyle(
-                                        color = Color.White.copy(alpha = 0.35f),
+                                        color = effectiveWhite.copy(alpha = 0.35f),
                                         fontWeight = unsungWeight
                                     )
                                 ) {
@@ -217,7 +236,7 @@ fun WordByWordLyricLine(
                         fontWeight = FontWeight.Normal,
                         fontStyle = FontStyle.Italic,
                         fontFamily = fontFamily,
-                        color = Color.White.copy(alpha = 0.80f),
+                        color = effectiveWhite.copy(alpha = 0.80f),
                         textAlign = textAlign
                     )
                 }
@@ -228,7 +247,7 @@ fun WordByWordLyricLine(
                         fontSize = (fontSize.value * 0.65f).coerceIn(9f, 14f).sp,
                         fontWeight = FontWeight.Medium,
                         fontFamily = fontFamily,
-                        color = primaryColor.copy(alpha = 0.90f),
+                        color = effectivePrimary.copy(alpha = 0.90f),
                         textAlign = textAlign,
                         modifier = Modifier.padding(top = 2.dp)
                     )

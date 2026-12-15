@@ -9,7 +9,10 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -65,27 +68,48 @@ import com.example.ui.theme.VisualThemePreset
 import com.example.data.TimedLine
 import com.example.data.UserSettingsEntity
 import com.example.ui.LyricsViewModel
+import com.example.ui.components.AestheticsLiveStagePreviewCard
+import com.example.ui.components.AmbientBackgroundEffect
 import com.example.ui.components.AodClockDisplay
+import com.example.ui.components.AodClockMiniBadge
 import com.example.ui.components.AodClockStyleRegistry
 import com.example.ui.components.CanvasScreensaver
+import com.example.ui.components.EffectMiniCanvasBadge
 import com.example.ui.components.FluidAuraBackground
 import com.example.ui.components.AudioWaveformVisualizer
 import com.example.ui.components.WaveformVisualizerStyle
 import com.example.ui.components.OffsetSyncController
+import com.example.ui.components.WordByWordLyricLine
 import java.util.Calendar
 import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectDragGestures
 import kotlin.math.roundToInt
 import com.example.service.MediaStateHolder
+import com.example.firebase.AccountEntitlementState
+import com.example.firebase.AuthUserInfo
+import com.example.firebase.PremiumCatalog
+import com.example.ui.components.AccountEntitlementCard
+import com.example.ui.components.PremiumFeatureGate
+import com.example.ui.components.PremiumUnlockDialog
+import com.example.ui.components.ProLockBadge
+import com.example.ui.components.findActivity
 import java.text.SimpleDateFormat
 import java.util.Date
 fun android.graphics.Bitmap?.toSafeImageBitmap(): androidx.compose.ui.graphics.ImageBitmap? {
-    if (this == null || this.isRecycled) return null
+    if (this == null || this.isRecycled || this.width <= 0 || this.height <= 0) return null
     return try {
-        this.asImageBitmap()
+        val safeSrc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            this.config == android.graphics.Bitmap.Config.HARDWARE
+        ) {
+            this.copy(android.graphics.Bitmap.Config.ARGB_8888, false) ?: return null
+        } else {
+            this
+        }
+        safeSrc.asImageBitmap()
     } catch (_: Throwable) {
         null
     }
@@ -117,16 +141,44 @@ fun LyricsMainScreen(
     val isLoading by viewModel.isLoadingLyrics.collectAsStateWithLifecycle()
     val apiError by viewModel.apiError.collectAsStateWithLifecycle()
 
-    // Ad-unlocked Premium states collected dynamically
-    // Premium active state
+    // Account & Premium Entitlement states collected dynamically
     val isPremiumActive by viewModel.isPremiumActive.collectAsStateWithLifecycle()
+    val authUser by viewModel.authUser.collectAsStateWithLifecycle()
+    val entitlementState by viewModel.entitlementState.collectAsStateWithLifecycle()
+    val isCloudPremium by viewModel.isCloudPremium.collectAsStateWithLifecycle()
+    val testPremiumOverride by viewModel.testPremiumOverride.collectAsStateWithLifecycle()
+    val isAuthBusy by viewModel.isAuthBusy.collectAsStateWithLifecycle()
+    val authError by viewModel.authError.collectAsStateWithLifecycle()
+    val hostActivity = remember(context) { context.findActivity() }
+    var showPremiumDialog by remember { mutableStateOf(false) }
+    var lockedFeaturePrompt by remember { mutableStateOf<String?>(null) }
+    val openPremiumModal: (String?) -> Unit = { feature ->
+        lockedFeaturePrompt = feature
+        showPremiumDialog = true
+    }
 
     val dynamicPrimaryColor by viewModel.dynamicPrimaryColor.collectAsStateWithLifecycle()
     val dynamicSecondaryColor by viewModel.dynamicSecondaryColor.collectAsStateWithLifecycle()
 
+    val effectiveThemeName = if (isPremiumActive || PremiumCatalog.isThemeFree(settings.selectedTheme)) {
+        settings.selectedTheme
+    } else {
+        "Obsidian Cyber"
+    }
+    val effectiveScreenSaver = if (isPremiumActive || PremiumCatalog.isVisualizerFree(settings.screenSaver)) {
+        settings.screenSaver
+    } else {
+        "Neon Audio Waveform"
+    }
+    val effectivePanelEffect = if (isPremiumActive || PremiumCatalog.isPanelEffectFree(settings.panelBackgroundEffect)) {
+        settings.panelBackgroundEffect
+    } else {
+        "Pulse"
+    }
+
     // Resolve Dynamic colors smoothly animated and extracted from album art dominant hues
     val currentTheme = com.example.ui.theme.AlbumArtThemeManager.rememberAnimatedDynamicTheme(
-        selectedThemeName = settings.selectedTheme,
+        selectedThemeName = effectiveThemeName,
         isDynamicTheme = settings.isDynamicTheme
     )
 
@@ -140,28 +192,33 @@ fun LyricsMainScreen(
     // "overlay" -> Locked transparent window mockup simulation
     // "aod" -> Immersive OLED Always on Display simulation preview
     // "settings" -> API inputs, permission controls, and local history cache
-    var selectedTab by remember { mutableStateOf("sync") }
+    var selectedTab by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("sync") }
     
     // Quick full immersion screensaver states toggled by testing actions
-    var showFullscreenSaverDemo by remember { mutableStateOf(false) }
+    var showFullscreenSaverDemo by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
     // Floating Overlay HUD state
-    var isSimulatedOverlayActive by remember { mutableStateOf(false) }
+    var isSimulatedOverlayActive by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
 
     // Spotify-Style Multi-Script Karaoke Stage Modal
-    var showSpotifyLyricsStage by remember { mutableStateOf(false) }
-    var showReSearchLyricsDialog by remember { mutableStateOf(false) }
+    var showSpotifyLyricsStage by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     val recognitionState by viewModel.recognitionState.collectAsStateWithLifecycle()
+    val isWordSyncEnabled by viewModel.isWordByWordSync.collectAsStateWithLifecycle()
     LaunchedEffect(recognitionState) {
         if (recognitionState is com.example.service.RecognitionState.Success) {
             showSpotifyLyricsStage = true
+            viewModel.consumeRecognitionSuccess()
         }
     }
 
-    // Word Sync Unavailable Top Banner Pill (auto-dismisses after 3 seconds on new song)
+    // Word Sync Unavailable Top Banner Pill (only shown when Pro Word-by-Word sync is enabled)
     var showWordSyncUnavailableBanner by remember { mutableStateOf(false) }
     var lastSongKeyForBanner by remember { mutableStateOf("") }
-    LaunchedEffect(title, artist, lyricsList) {
+    LaunchedEffect(title, artist, lyricsList, isPremiumActive, isWordSyncEnabled) {
+        if (!isPremiumActive || !isWordSyncEnabled) {
+            showWordSyncUnavailableBanner = false
+            return@LaunchedEffect
+        }
         val currentKey = "${title.trim()} - ${artist.trim()}".trim()
         val isValidSong = currentKey.isNotBlank() &&
                 !title.contains("Waiting", ignoreCase = true) &&
@@ -250,10 +307,16 @@ fun LyricsMainScreen(
     val onboardingPrefs = remember(context) {
         context.getSharedPreferences("lyrics_permission_onboarding", Context.MODE_PRIVATE)
     }
-    var showPermissionSetupDialog by remember {
+    var showPermissionSetupDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        kotlinx.coroutines.delay(350L)
+        val alreadyShownOnce = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            onboardingPrefs.getBoolean("shown_initial_prompt", false)
+        }
         val allCoreGranted = hasOverlayPerm && hasNotifListenerPerm && hasMicPerm
-        val alreadyShownOnce = onboardingPrefs.getBoolean("shown_initial_prompt", false)
-        mutableStateOf(!allCoreGranted && !alreadyShownOnce)
+        if (!allCoreGranted && !alreadyShownOnce) {
+            showPermissionSetupDialog = true
+        }
     }
 
     fun startFloatingOverlayServiceCleanly() {
@@ -490,6 +553,8 @@ fun LyricsMainScreen(
         com.example.ui.components.SpotifyLyricsStage(
             viewModel = viewModel,
             fontFamily = customFontFamily,
+            isPremiumActive = isPremiumActive,
+            onRequireUnlock = { feature -> openPremiumModal(feature) },
             onClose = { showSpotifyLyricsStage = false },
             onRequestSongIdentifier = launchAmbientListeningWithCheck
         )
@@ -500,7 +565,7 @@ fun LyricsMainScreen(
     if (showFullscreenSaverDemo) {
         FullscreenSaverScreen(
             theme = currentTheme,
-            saverType = settings.screenSaver,
+            saverType = effectiveScreenSaver,
             title = title,
             artist = artist,
             progress = progress,
@@ -515,7 +580,9 @@ fun LyricsMainScreen(
             onTogglePlay = { viewModel.togglePlayPause() },
             isHapticEnabled = settings.isHapticEngineEnabled && isPremiumActive,
             displayStyle = settings.displayStyle,
-            isAllCaps = settings.isAllCapsLyrics
+            isAllCaps = settings.isAllCapsLyrics,
+            panelBackgroundEffect = effectivePanelEffect,
+            isDynamicTheme = settings.isDynamicTheme
         )
         return
     }
@@ -541,66 +608,97 @@ fun LyricsMainScreen(
         )
     }
 
-    if (showReSearchLyricsDialog) {
-        com.example.ui.components.ReSearchLyricsDialog(
-            initialQuery = "${title.trim()} ${artist.trim()}".trim(),
-            viewModel = viewModel,
+    if (showPremiumDialog) {
+        PremiumUnlockDialog(
+            featureName = lockedFeaturePrompt,
             theme = currentTheme,
-            onDismiss = { showReSearchLyricsDialog = false }
+            authUser = authUser,
+            entitlementState = entitlementState,
+            isPremiumActive = isPremiumActive,
+            isCloudPremium = isCloudPremium,
+            testPremiumOverride = testPremiumOverride,
+            isAuthBusy = isAuthBusy,
+            authError = authError,
+            onGoogleSignIn = {
+                hostActivity?.let { viewModel.signInWithGoogle(it) }
+                    ?: Toast.makeText(context, "Unable to open Google Sign-In.", Toast.LENGTH_SHORT).show()
+            },
+            onMicrosoftSignIn = {
+                hostActivity?.let { viewModel.signInWithMicrosoft(it) }
+                    ?: Toast.makeText(context, "Unable to open Microsoft Sign-In.", Toast.LENGTH_SHORT).show()
+            },
+            onFacebookSignIn = {
+                hostActivity?.let { viewModel.signInWithFacebook(it) }
+                    ?: Toast.makeText(context, "Unable to open Facebook Sign-In.", Toast.LENGTH_SHORT).show()
+            },
+            onRefreshEntitlement = { viewModel.refreshCloudEntitlement() },
+            onSignOut = { viewModel.signOutAccount() },
+            onToggleTestPremium = { viewModel.setTestPremiumOverride(it) },
+            onDismissError = { viewModel.clearAuthError() },
+            onDismiss = { showPremiumDialog = false }
         )
     }
 
-    // Standard Scaffold with clean edge-to-edge support
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        bottomBar = {
-            if (!settings.isTouchLocked) {
-                NavigationBar(
-                    containerColor = Color(0xFF06151E),
-                    tonalElevation = 8.dp,
-                    modifier = Modifier.navigationBarsPadding()
-                ) {
-                    val tabsList = listOf(
-                        Triple("sync", "Lyrics", Icons.Default.Home),
-                        Triple("themes", "Aesthetics", Icons.Default.Star),
-                        Triple("overlay", "Overlay", Icons.Default.Menu),
-                        Triple("aod", "AOD", Icons.Default.Favorite),
-                        Triple("settings", "Settings", Icons.Default.Settings)
-                    )
-                    tabsList.forEach { (route, label, icon) ->
-                        val active = selectedTab == route
-                        NavigationBarItem(
-                            selected = active,
-                            onClick = { selectedTab = route },
-                            modifier = Modifier.testTag("nav_${route}"),
-                            icon = { Icon(icon, contentDescription = label) },
-                            label = { Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium) },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = Color(0xFF00E5FF),
-                                selectedTextColor = Color(0xFF00E5FF),
-                                indicatorColor = Color(0xFF00E5FF).copy(alpha = 0.22f),
-                                unselectedIconColor = Color(0xFF5A849B),
-                                unselectedTextColor = Color(0xFF5A849B)
-                            )
+    // Full-bleed edge-to-edge aura behind Scaffold (so ambient glow extends seamlessly behind status bar)
+    Box(modifier = modifier.fillMaxSize()) {
+        FluidAuraBackground(
+            auraColors = auraColors,
+            isPlaying = isPlaying,
+            darkOverlayAlpha = 0.34f,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            bottomBar = {
+                if (!settings.isTouchLocked) {
+                    NavigationBar(
+                        containerColor = androidx.compose.ui.graphics.lerp(Color(0xFF070A10), currentTheme.backgroundColor, 0.72f),
+                        tonalElevation = 8.dp
+                    ) {
+                        val tabsList = listOf(
+                            Triple("sync", "Lyrics", Pair(Icons.Filled.Lyrics, Icons.Outlined.Lyrics)),
+                            Triple("themes", "Aesthetics", Pair(Icons.Filled.Palette, Icons.Outlined.Palette)),
+                            Triple("overlay", "Overlay", Pair(Icons.Filled.Layers, Icons.Outlined.Layers)),
+                            Triple("aod", "AOD", Pair(Icons.Filled.Bedtime, Icons.Outlined.Bedtime)),
+                            Triple("settings", "Settings", Pair(Icons.Filled.Settings, Icons.Outlined.Settings))
                         )
+                        tabsList.forEach { (route, label, iconPair) ->
+                            val active = selectedTab == route
+                            NavigationBarItem(
+                                selected = active,
+                                onClick = { selectedTab = route },
+                                modifier = Modifier.testTag("nav_${route}"),
+                                icon = { Icon(if (active) iconPair.first else iconPair.second, contentDescription = label) },
+                                label = {
+                                    Text(
+                                        text = label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = currentTheme.primaryColor,
+                                    selectedTextColor = currentTheme.primaryColor,
+                                    indicatorColor = currentTheme.primaryColor.copy(alpha = 0.20f),
+                                    unselectedIconColor = Color.White.copy(alpha = 0.62f),
+                                    unselectedTextColor = Color.White.copy(alpha = 0.62f)
+                                )
+                            )
+                        }
                     }
                 }
-            }
-        },
-        containerColor = Color.Transparent
-    ) { innerPadding ->
-        // Custom background visual overlay with dynamic Fluid Aura
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            // Dynamic harmonic Lissajous aura background
-            FluidAuraBackground(
-                auraColors = auraColors,
-                isPlaying = isPlaying,
-                modifier = Modifier.fillMaxSize()
-            )
+            },
+            containerColor = Color.Transparent
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
 
             // Word Sync Unavailable Top Banner Pill (auto-dismisses after 3 seconds on new song)
             AnimatedVisibility(
@@ -639,17 +737,7 @@ fun LyricsMainScreen(
                     }
                 }
             }
-            // Background Canvas Screen saver behind UI
-            if (settings.screenSaver != "None" && selectedTab != "aod") {
-                CanvasScreensaver(
-                    saverType = settings.screenSaver,
-                    theme = currentTheme,
-                    isDimmedAod = false,
-                    modifier = Modifier.fillMaxSize(),
-                    isPlaying = isPlaying,
-                    auraColors = auraColors
-                )
-            }
+            // Visualizer & ambient background effects are rendered inside the Lyrics Panels, Stage, and AOD screens
 
             // Smooth animated screen switching
             AnimatedContent(
@@ -674,6 +762,9 @@ fun LyricsMainScreen(
                         isLoading = isLoading,
                         apiError = apiError,
                         isPremiumActive = isPremiumActive,
+                        authUser = authUser,
+                        isCloudPremium = isCloudPremium,
+                        testPremiumOverride = testPremiumOverride,
                         hasOverlayPermission = hasOverlayPerm,
                         hasNotificationAccess = hasNotifListenerPerm,
                         hasMicPermission = hasMicPerm,
@@ -684,7 +775,7 @@ fun LyricsMainScreen(
                         onLaunchFloatingBubble = {
                             launchFloatingOverlayWithCheck()
                         },
-                        onRequireUnlock = { },
+                        onRequireUnlock = { feature -> openPremiumModal(feature.ifBlank { null }) },
                         onLaunchSaver = {
                             showFullscreenSaverDemo = true
                         },
@@ -703,7 +794,7 @@ fun LyricsMainScreen(
                         settings = settings,
                         customFontFamily = customFontFamily,
                         isPremiumActive = isPremiumActive,
-                        onRequireUnlock = { }
+                        onRequireUnlock = { feature -> openPremiumModal(feature) }
                     )
                     "overlay" -> OverlayTab(
                         viewModel = viewModel,
@@ -718,6 +809,8 @@ fun LyricsMainScreen(
                         isSimulatedActive = isSimulatedOverlayActive,
                         onToggleSimulated = { isSimulatedOverlayActive = it },
                         hasOverlayPermission = hasOverlayPerm,
+                        isPremiumActive = isPremiumActive,
+                        onRequireUnlock = { feature -> openPremiumModal(feature) },
                         onLaunchFloatingBubble = launchFloatingOverlayWithCheck,
                         onRequestOverlayDirectly = { openOverlaySystemSettings(true) }
                     )
@@ -725,6 +818,9 @@ fun LyricsMainScreen(
                         viewModel = viewModel,
                         theme = currentTheme,
                         settings = settings,
+                        customFontFamily = customFontFamily,
+                        isPremiumActive = isPremiumActive,
+                        onRequireUnlock = { feature -> openPremiumModal(feature) },
                         onLaunchAod = {
                             try {
                                 val intent = android.content.Intent(context, com.example.LockScreenAodActivity::class.java).apply {
@@ -743,13 +839,19 @@ fun LyricsMainScreen(
                         settings = settings,
                         isPremiumActive = isPremiumActive,
                         premiumTimeLeft = 0L,
+                        authUser = authUser,
+                        entitlementState = entitlementState,
+                        isCloudPremium = isCloudPremium,
+                        testPremiumOverride = testPremiumOverride,
+                        isAuthBusy = isAuthBusy,
+                        authError = authError,
                         hasNotificationAccess = hasNotifListenerPerm,
                         hasOverlayPermission = hasOverlayPerm,
                         hasMicPermission = hasMicPerm,
                         onRequestNotificationDirectly = { openNotificationSystemSettings(true) },
                         onRequestOverlayDirectly = { openOverlaySystemSettings(true) },
                         onRequestMicDirectly = { requestMicSystemPermission(true) },
-                        onRequireUnlock = { }
+                        onRequireUnlock = { feature -> openPremiumModal(feature) }
                     )
                 }
             }
@@ -769,10 +871,13 @@ fun LyricsMainScreen(
                     onClose = { isSimulatedOverlayActive = false },
                     onOpenSpotifyStage = { showSpotifyLyricsStage = true },
                     onLaunchAmbientListening = launchAmbientListeningWithCheck,
-                    viewModel = viewModel
+                    viewModel = viewModel,
+                    isPremiumActive = isPremiumActive,
+                    onRequireUnlock = { feature -> openPremiumModal(feature) }
                 )
             }
         }
+    }
     }
 }
 
@@ -795,6 +900,9 @@ fun DashboardTab(
     isLoading: Boolean,
     apiError: String?,
     isPremiumActive: Boolean,
+    authUser: AuthUserInfo? = null,
+    isCloudPremium: Boolean = false,
+    testPremiumOverride: Boolean = false,
     hasOverlayPermission: Boolean = true,
     hasNotificationAccess: Boolean = true,
     hasMicPermission: Boolean = true,
@@ -824,27 +932,21 @@ fun DashboardTab(
     var inputArtistName by remember { mutableStateOf("") }
     var inputDurationSecs by remember { mutableStateOf("180") }
     var showReSearchDialog by remember { mutableStateOf(false) }
+    var customReSearchInitialQuery by remember { mutableStateOf<String?>(null) }
 
     if (showReSearchDialog) {
         com.example.ui.components.ReSearchLyricsDialog(
-            initialQuery = "$title $artist".trim(),
+            initialQuery = customReSearchInitialQuery?.takeIf { it.isNotBlank() } ?: "$title $artist".trim(),
             viewModel = viewModel,
             theme = theme,
-            onDismiss = { showReSearchDialog = false }
+            onDismiss = {
+                showReSearchDialog = false
+                customReSearchInitialQuery = null
+            }
         )
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        com.example.ui.components.AmbientBackgroundEffect(
-            effectName = settings.panelBackgroundEffect,
-            primaryColor = theme.primaryColor,
-            secondaryColor = theme.secondaryColor,
-            isAodMode = false,
-            modifier = Modifier.fillMaxSize(),
-            isPlaying = isPlaying,
-            auraColors = dashboardAuraColors
-        )
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -864,6 +966,7 @@ fun DashboardTab(
                 // Live NotificationListenerService / MediaController status badge
                 Row(
                     modifier = Modifier
+                        .heightIn(min = 38.dp)
                         .clip(RoundedCornerShape(50))
                         .background(
                             if (isListenerConnected || hasNotificationAccess) Color(0xFF00E676).copy(alpha = 0.14f)
@@ -876,7 +979,7 @@ fun DashboardTab(
                             RoundedCornerShape(50)
                         )
                         .clickable { onLaunchNotificationDetect() }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
                         .testTag("media_listener_status_badge"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -889,7 +992,7 @@ fun DashboardTab(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = if (activeSessionCount > 0) "$activeSessionCount Active" else if (isListenerConnected || hasNotificationAccess) "Listener Ready" else "Grant Access",
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (isListenerConnected || hasNotificationAccess) Color(0xFF00E676) else Color(0xFFFFB74D),
                         maxLines = 1,
@@ -900,6 +1003,7 @@ fun DashboardTab(
                 IconButton(
                     onClick = onOpenSpotifyStage,
                     modifier = Modifier
+                        .size(48.dp)
                         .background(theme.secondaryColor.copy(alpha = 0.2f), CircleShape)
                         .testTag("launch_spotify_stage_btn")
                 ) {
@@ -913,15 +1017,92 @@ fun DashboardTab(
                 IconButton(
                     onClick = onLaunchSaver,
                     modifier = Modifier
+                        .size(48.dp)
                         .background(theme.primaryColor.copy(alpha = 0.15f), CircleShape)
                         .testTag("launch_saver_btn")
                 ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = "Fullscreen", tint = theme.primaryColor)
+                    Icon(
+                        imageVector = Icons.Default.SmartDisplay,
+                        contentDescription = "Visualizer Screensaver",
+                        tint = theme.primaryColor
+                    )
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Account & Premium Status Strip
+        val accountAccent = when {
+            isCloudPremium -> Color(0xFF00E676)
+            com.example.BuildConfig.DEBUG && testPremiumOverride -> Color(0xFFFFB74D)
+            else -> theme.primaryColor
+        }
+        Surface(
+            color = accountAccent.copy(alpha = 0.08f),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, accountAccent.copy(alpha = 0.32f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { onRequireUnlock("") }
+                .testTag("dashboard_account_pro_badge")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Icon(
+                        imageVector = if (isPremiumActive) Icons.Default.Verified else Icons.Default.WorkspacePremium,
+                        contentDescription = "Account and Premium Status",
+                        tint = accountAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = when {
+                            isCloudPremium && authUser != null -> "${authUser.displayName} • Cloud Pro"
+                            com.example.BuildConfig.DEBUG && testPremiumOverride -> "QA Test Mode Active • Pro Unlocked"
+                            authUser != null -> "${authUser.displayName} (${authUser.providerType.displayLabel}) • Free"
+                            else -> "Sign in to sync account & Pro features"
+                        },
+                        color = Color.White.copy(alpha = 0.92f),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    color = accountAccent.copy(alpha = 0.18f),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(1.dp, accountAccent.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = when {
+                            isCloudPremium -> "PRO"
+                            com.example.BuildConfig.DEBUG && testPremiumOverride -> "QA PRO"
+                            authUser != null -> "UPGRADE"
+                            else -> "SIGN IN"
+                        },
+                        color = accountAccent,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Black,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         // REACTIVE PERMISSION DIAGNOSTIC CARD
         if (!hasOverlayPermission || !hasNotificationAccess || !hasMicPermission) {
@@ -957,17 +1138,17 @@ fun DashboardTab(
                         }
                         TextButton(
                             onClick = { onPromptPermissions("") },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            modifier = Modifier.heightIn(min = 34.dp)
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.heightIn(min = 40.dp)
                         ) {
-                            Text("Setup All", fontSize = 10.5.sp, color = theme.primaryColor, fontWeight = FontWeight.ExtraBold, maxLines = 1, softWrap = false)
+                            Text("Setup All", fontSize = 11.sp, color = theme.primaryColor, fontWeight = FontWeight.ExtraBold, maxLines = 1, softWrap = false)
                         }
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = "Grant missing permissions so auto song detection, mic listening, and floating lyrics work seamlessly:",
                         color = Color.White.copy(alpha = 0.8f),
-                        fontSize = 11.sp
+                        fontSize = 11.5.sp
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(
@@ -977,31 +1158,31 @@ fun DashboardTab(
                         if (!hasNotificationAccess) {
                             Button(
                                 onClick = { onRequestNotificationDirectly() },
-                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFB74D), contentColor = Color.Black),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                             ) {
-                                Text("Media Access", fontSize = 10.sp, color = Color.Black, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Media Access", fontSize = 11.sp, color = Color.Black, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         if (!hasOverlayPermission) {
                             Button(
                                 onClick = { onRequestOverlayDirectly() },
-                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF9800), contentColor = Color.Black),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                             ) {
-                                Text("Overlay Bubble", fontSize = 10.sp, color = Color.Black, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Overlay Bubble", fontSize = 11.sp, color = Color.Black, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                         if (!hasMicPermission) {
                             Button(
                                 onClick = { onRequestMicDirectly() },
-                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = theme.primaryColor, contentColor = micFg),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                             ) {
-                                Text("Mic Listen", fontSize = 10.sp, color = micFg, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("Mic Listen", fontSize = 11.sp, color = micFg, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }
@@ -1010,33 +1191,35 @@ fun DashboardTab(
         }
 
         // QUICK ACTION LAUNCH FLOATING LYRICS CARD
-        val launchCardColors by viewModel.auraColors.collectAsStateWithLifecycle()
-        val launchGradient = remember(launchCardColors, theme.primaryColor, theme.secondaryColor) {
+        val launchGradient = remember(dashboardAuraColors, theme.primaryColor, theme.secondaryColor) {
             Brush.linearGradient(
                 colors = listOf(
-                    (launchCardColors.getOrNull(0) ?: theme.primaryColor).copy(alpha = 0.35f),
-                    (launchCardColors.getOrNull(1) ?: theme.secondaryColor).copy(alpha = 0.25f),
+                    (dashboardAuraColors.getOrNull(0) ?: theme.primaryColor).copy(alpha = 0.35f),
+                    (dashboardAuraColors.getOrNull(1) ?: theme.secondaryColor).copy(alpha = 0.25f),
                     theme.secondaryColor.copy(alpha = 0.28f)
                 )
             )
         }
-        val launchBorderGradient = remember(launchCardColors, theme.primaryColor, theme.secondaryColor) {
+        val launchBorderGradient = remember(dashboardAuraColors, theme.primaryColor, theme.secondaryColor) {
             Brush.linearGradient(
                 colors = listOf(
                     theme.primaryColor.copy(alpha = 0.75f),
                     theme.secondaryColor.copy(alpha = 0.75f),
-                    (launchCardColors.getOrNull(2) ?: theme.primaryColor).copy(alpha = 0.65f)
+                    (dashboardAuraColors.getOrNull(2) ?: theme.primaryColor).copy(alpha = 0.65f)
                 )
             )
         }
 
+        val launchBubbleFg = theme.primaryColor.contrastForeground()
         Card(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(bottom = 14.dp)
                 .testTag("launch_floating_lyrics_card"),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF09222E)),
-            border = BorderStroke(1.2.dp, Color(0xFF00E5FF).copy(alpha = 0.5f)),
+            colors = CardDefaults.cardColors(
+                containerColor = androidx.compose.ui.graphics.lerp(Color(0xFF0A0E18), theme.backgroundColor, 0.74f).copy(alpha = 0.90f)
+            ),
+            border = BorderStroke(1.2.dp, launchBorderGradient),
             shape = RoundedCornerShape(18.dp)
         ) {
             Row(
@@ -1053,37 +1236,42 @@ fun DashboardTab(
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Box(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(42.dp)
                             .background(
-                                Color(0xFF00E5FF),
+                                theme.primaryColor,
                                 CircleShape
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.MusicNote, contentDescription = null, tint = Color.Black, modifier = Modifier.size(22.dp))
+                        Icon(Icons.Default.Layers, contentDescription = null, tint = launchBubbleFg, modifier = Modifier.size(22.dp))
                     }
                     Spacer(modifier = Modifier.width(12.dp))
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = "Launch Floating Lyrics Bubble",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.sp,
-                            fontFamily = FontFamily.SansSerif
+                            fontFamily = FontFamily.SansSerif,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (hasOverlayPermission) "Always-visible floating bubble & HUD over any app" else "Tap to grant overlay access & launch floating bubble",
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.SansSerif
+                            text = if (hasOverlayPermission) "Floating bubble & HUD over any app" else "Tap to allow overlay & launch bubble",
+                            color = Color.White.copy(alpha = 0.78f),
+                            fontSize = 11.5.sp,
+                            lineHeight = 15.sp,
+                            fontFamily = FontFamily.SansSerif,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
                 Icon(
-                    imageVector = Icons.Default.PlayArrow,
-                    contentDescription = "Start",
-                    tint = Color(0xFF00E5FF),
-                    modifier = Modifier.size(24.dp)
+                    imageVector = Icons.AutoMirrored.Filled.Launch,
+                    contentDescription = "Launch Floating Bubble",
+                    tint = theme.primaryColor,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
@@ -1097,42 +1285,99 @@ fun DashboardTab(
         val showMeaning by viewModel.showMeaning.collectAsStateWithLifecycle()
         val isWordSyncEnabled by viewModel.isWordByWordSync.collectAsStateWithLifecycle()
 
-        // Dynamic cover-tinted card container color (Deep teal matching older version snap)
-        val dynamicCardBg = Color(0xFF0A2735)
+        val dashboardOffset by MediaStateHolder.lyricsOffset.collectAsState()
+        val dashboardActiveIndex = remember(lyricsList, progress, dashboardOffset) {
+            if (lyricsList.isEmpty()) -1
+            else {
+                val idx = lyricsList.indexOfLast { it.timeMs <= progress + dashboardOffset }
+                if (idx == -1) 0 else idx.coerceIn(0, lyricsList.lastIndex)
+            }
+        }
 
+        // Dynamic cover-tinted card container color reacting to active song palette
+        val dynamicCardBg = androidx.compose.ui.graphics.lerp(Color(0xFF090D16), theme.backgroundColor, 0.78f).copy(alpha = 0.86f)
+        val waitingBtnFg = theme.primaryColor.contrastForeground()
+
+        val isExternalStandalone = title.isNotEmpty() && MediaStateHolder.isExternalStandaloneMode()
         // Live Album Player and Active Scrolling Lyrics (Positioned at Top!)
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(if (title.isEmpty()) 250.dp else 390.dp)
+                .height(if (title.isEmpty()) 255.dp else if (isExternalStandalone) 495.dp else 430.dp)
                 .padding(bottom = 14.dp)
                 .testTag("top_live_lyrics_card"),
             colors = CardDefaults.cardColors(containerColor = dynamicCardBg),
             shape = RoundedCornerShape(24.dp),
-            border = BorderStroke(1.2.dp, Color(0xFF00E5FF).copy(alpha = 0.5f))
+            border = BorderStroke(
+                1.3.dp,
+                Brush.linearGradient(
+                    listOf(
+                        theme.primaryColor.copy(alpha = 0.72f),
+                        theme.secondaryColor.copy(alpha = 0.58f)
+                    )
+                )
+            )
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .clip(RoundedCornerShape(24.dp))
                     .padding(2.dp)
             ) {
                 // Dynamic Album Cover Stage Glow Backdrop
-                val stageGlowColors = remember(theme.primaryColor, theme.secondaryColor) {
+                val stageGlowColors = remember(theme.primaryColor, theme.secondaryColor, dashboardAuraColors) {
                     listOf(
-                        theme.primaryColor.copy(alpha = 0.28f),
-                        theme.secondaryColor.copy(alpha = 0.18f),
-                        theme.primaryColor.copy(alpha = 0.08f),
+                        (dashboardAuraColors.getOrNull(0) ?: theme.primaryColor).copy(alpha = 0.34f),
+                        (dashboardAuraColors.getOrNull(1) ?: theme.secondaryColor).copy(alpha = 0.24f),
+                        theme.primaryColor.copy(alpha = 0.10f),
                         Color.Transparent
                     )
                 }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .blur(55.dp)
                         .background(
                             Brush.radialGradient(colors = stageGlowColors)
                         )
                 )
+
+                // User-selected Canvas Visualizer & Ambient Effects routed cleanly inside Lyrics Card (entitlement-enforced)
+                val effectiveCardSaver = if (isPremiumActive || PremiumCatalog.isVisualizerFree(settings.screenSaver)) {
+                    settings.screenSaver
+                } else {
+                    "Neon Audio Waveform"
+                }
+                val effectiveCardPanelEffect = if (isPremiumActive || PremiumCatalog.isPanelEffectFree(settings.panelBackgroundEffect)) {
+                    settings.panelBackgroundEffect
+                } else {
+                    "Pulse"
+                }
+                val effectiveDashboardAuraColors = if (settings.isDynamicTheme) dashboardAuraColors else emptyList()
+                if (effectiveCardSaver != "None") {
+                    CanvasScreensaver(
+                        saverType = effectiveCardSaver,
+                        theme = theme,
+                        isDimmedAod = false,
+                        modifier = Modifier.fillMaxSize(),
+                        isPlaying = isPlaying,
+                        auraColors = effectiveDashboardAuraColors,
+                        activeLineIndex = dashboardActiveIndex
+                    )
+                }
+                if (effectiveCardPanelEffect != "None" &&
+                    (effectiveCardSaver == "None" || !effectiveCardPanelEffect.equals("Pulse", ignoreCase = true))
+                ) {
+                    com.example.ui.components.AmbientBackgroundEffect(
+                        effectName = effectiveCardPanelEffect,
+                        primaryColor = theme.primaryColor,
+                        secondaryColor = theme.secondaryColor,
+                        isAodMode = false,
+                        modifier = Modifier.fillMaxSize(),
+                        isPlaying = isPlaying,
+                        auraColors = effectiveDashboardAuraColors,
+                        activeLineIndex = dashboardActiveIndex
+                    )
+                }
 
                 if (title.isEmpty()) {
                     // LIVE MUSIC LISTENER WAITING STATE (No Dummy/Test Data)
@@ -1168,14 +1413,14 @@ fun DashboardTab(
                                 .size(64.dp)
                                 .graphicsLayer(scaleX = pulseScale, scaleY = pulseScale)
                                 .clip(CircleShape)
-                                .background(Color(0xFF00E5FF).copy(alpha = 0.12f))
-                                .border(1.5.dp, Color(0xFF00E5FF).copy(alpha = pulseAlpha), CircleShape),
+                                .background(theme.primaryColor.copy(alpha = 0.14f))
+                                .border(1.5.dp, theme.primaryColor.copy(alpha = pulseAlpha), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Headphones,
                                 contentDescription = "Listening",
-                                tint = Color(0xFF00E5FF),
+                                tint = theme.primaryColor,
                                 modifier = Modifier.size(30.dp)
                             )
                         }
@@ -1187,14 +1432,14 @@ fun DashboardTab(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFF00E5FF))
+                                    .background(theme.primaryColor)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "LISTENING FOR LIVE MUSIC",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                color = Color(0xFF00E5FF),
+                                color = theme.primaryColor,
                                 letterSpacing = 1.3.sp
                             )
                         }
@@ -1220,14 +1465,14 @@ fun DashboardTab(
                                     modifier = Modifier.heightIn(min = 46.dp),
                                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
                                     colors = ButtonDefaults.buttonColors(
-                                        containerColor = Color(0xFF00E5FF),
-                                        contentColor = Color.Black
+                                        containerColor = theme.primaryColor,
+                                        contentColor = waitingBtnFg
                                     ),
                                     shape = RoundedCornerShape(50)
                                 ) {
-                                    Icon(Icons.Default.Sync, contentDescription = null, tint = Color.Black, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Default.Sync, contentDescription = null, tint = waitingBtnFg, modifier = Modifier.size(18.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
-                                    Text("Scan Device Media", fontSize = 12.sp, color = Color.Black, fontWeight = FontWeight.Bold, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
+                                    Text("Scan Device Media", fontSize = 12.sp, color = waitingBtnFg, fontWeight = FontWeight.Bold, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
                                 }
                         }
                     }
@@ -1258,7 +1503,10 @@ fun DashboardTab(
                                     ),
                                 contentAlignment = Alignment.Center
                             ) {
-                                val safeArtBmp = artBitmap.toSafeImageBitmap()
+                                val safeArtBmp = remember(artBitmap) { artBitmap.toSafeImageBitmap() }
+                                var artLoadFailed by remember(artUrl) { mutableStateOf(false) }
+                                val hasValidHttpUrl = artUrl.startsWith("http://", ignoreCase = true) ||
+                                    artUrl.startsWith("https://", ignoreCase = true)
                                 if (safeArtBmp != null) {
                                     androidx.compose.foundation.Image(
                                         bitmap = safeArtBmp,
@@ -1266,9 +1514,15 @@ fun DashboardTab(
                                         modifier = Modifier.fillMaxSize(),
                                         contentScale = ContentScale.Crop
                                     )
-                                } else if (artUrl.isNotEmpty()) {
+                                } else if (hasValidHttpUrl && !artLoadFailed) {
+                                    val coverRequest = remember(artUrl) {
+                                        coil.request.ImageRequest.Builder(context)
+                                            .data(artUrl)
+                                            .allowHardware(false)
+                                            .build()
+                                    }
                                     AsyncImage(
-                                        model = artUrl,
+                                        model = coverRequest,
                                         contentDescription = "Album Art",
                                         modifier = Modifier.fillMaxSize(),
                                         contentScale = ContentScale.Crop,
@@ -1277,6 +1531,10 @@ fun DashboardTab(
                                             if (drawable is android.graphics.drawable.BitmapDrawable) {
                                                 MediaStateHolder.processAlbumArtBitmap(drawable.bitmap)
                                             }
+                                        },
+                                        onError = {
+                                            artLoadFailed = true
+                                            MediaStateHolder.refreshTrackCoverArtIfFailed(artUrl)
                                         }
                                     )
                                 } else {
@@ -1337,25 +1595,25 @@ fun DashboardTab(
                                         Toast.makeText(context, "Saved permanently to offline favorites!", Toast.LENGTH_SHORT).show()
                                     }
                                 },
-                                modifier = Modifier.size(32.dp).testTag("favorite_heart_toggle")
+                                modifier = Modifier.size(48.dp).testTag("favorite_heart_toggle")
                             ) {
                                 Icon(
                                     imageVector = if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                                     contentDescription = "Toggle Favorite",
-                                    tint = if (isFav) Color.Red else Color.White.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(20.dp)
+                                    tint = if (isFav) Color.Red else Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(21.dp)
                                 )
                             }
 
                             IconButton(
                                 onClick = onOpenSpotifyStage,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(48.dp).testTag("card_fullscreen_stage_btn")
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Fullscreen,
                                     contentDescription = "Fullscreen Karaoke Stage",
                                     tint = theme.primaryColor,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
 
@@ -1364,29 +1622,48 @@ fun DashboardTab(
                                     viewModel.refreshLyrics()
                                     Toast.makeText(context, "Refreshing lyrics...", Toast.LENGTH_SHORT).show()
                                 },
-                                modifier = Modifier.size(32.dp).testTag("main_display_refresh_lyrics")
+                                modifier = Modifier.size(48.dp).testTag("main_display_refresh_lyrics")
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Refresh,
                                     contentDescription = "Refresh Lyrics",
                                     tint = Color.White.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(21.dp)
                                 )
                             }
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
 
-                        // LYRICS SHORTCUTS BAR: Romanize • Translate • Meaning (Tinted with Album Cover Colors)
+                        // LYRICS SHORTCUTS BAR: Romanize • Translate • Context • Word (Horizontally scrollable & zero clipping)
+                        val hasSongWordSync = remember(lyricsList) { lyricsList.any { it.words.isNotEmpty() } }
+                        val isWordSyncUnavailableForSong = lyricsList.isNotEmpty() && !hasSongWordSync
+                        val effectiveWordSync = isWordSyncEnabled && isPremiumActive && hasSongWordSync
+                        val showWordSyncLock = !isPremiumActive || isWordSyncUnavailableForSong
+                        var dashLockTapCount by remember(title, artist) { mutableStateOf(0) }
+                        var lastDashLockTapMs by remember(title, artist) { mutableStateOf(0L) }
+                        var showDashWordSyncUnavailableLine by remember(title, artist) { mutableStateOf(false) }
+                        var dashWordSyncTrigger by remember { mutableStateOf(0) }
+
+                        LaunchedEffect(dashWordSyncTrigger, showDashWordSyncUnavailableLine) {
+                            if (showDashWordSyncUnavailableLine) {
+                                kotlinx.coroutines.delay(3800L)
+                                showDashWordSyncUnavailableLine = false
+                                dashLockTapCount = 0
+                            }
+                        }
+
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             // 1. Romanize Shortcut Pill
                             Row(
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .heightIn(min = 38.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(
                                         if (!useNativeScript) theme.primaryColor.copy(alpha = 0.25f)
@@ -1399,24 +1676,27 @@ fun DashboardTab(
                                         RoundedCornerShape(50)
                                     )
                                     .clickable { viewModel.toggleScriptLyrics() }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
                                     .testTag("dashboard_romanize_shortcut"),
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
                                     text = if (useNativeScript) "देव" else "Eng",
-                                    fontSize = 10.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Black,
-                                    color = theme.primaryColor
+                                    color = theme.primaryColor,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = if (useNativeScript) "Romanize" else "Romanized",
-                                    fontSize = 10.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = Color.White,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
 
@@ -1424,7 +1704,7 @@ fun DashboardTab(
                             val isTranslateActive = settings.showTranslation
                             Row(
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .heightIn(min = 38.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(
                                         if (isTranslateActive) theme.secondaryColor.copy(alpha = 0.28f)
@@ -1437,7 +1717,7 @@ fun DashboardTab(
                                         RoundedCornerShape(50)
                                     )
                                     .clickable { viewModel.toggleTranslation() }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
                                     .testTag("dashboard_translate_shortcut"),
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
@@ -1448,13 +1728,14 @@ fun DashboardTab(
                                     tint = if (isTranslateActive) theme.secondaryColor else Color.White.copy(alpha = 0.75f),
                                     modifier = Modifier.size(13.dp)
                                 )
-                                Spacer(modifier = Modifier.width(3.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = "Translate",
-                                    fontSize = 10.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = if (isTranslateActive) theme.secondaryColor else Color.White,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
 
@@ -1462,7 +1743,7 @@ fun DashboardTab(
                             val isMeaningActive = showMeaning
                             Row(
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .heightIn(min = 38.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(
                                         if (isMeaningActive) theme.primaryColor.copy(alpha = 0.28f)
@@ -1475,7 +1756,7 @@ fun DashboardTab(
                                         RoundedCornerShape(50)
                                     )
                                     .clickable { viewModel.toggleMeaning() }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
                                     .testTag("dashboard_context_shortcut"),
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
@@ -1486,50 +1767,70 @@ fun DashboardTab(
                                     tint = if (isMeaningActive) theme.primaryColor else Color.White.copy(alpha = 0.75f),
                                     modifier = Modifier.size(13.dp)
                                 )
-                                Spacer(modifier = Modifier.width(3.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
                                     text = "Context",
-                                    fontSize = 10.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = if (isMeaningActive) theme.primaryColor else Color.White,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
 
-                            // 4. Word-by-Word Sync Shortcut Pill (Bitchord Style)
+                            // 4. Word-by-Word Sync Shortcut Pill
                             Row(
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .heightIn(min = 38.dp)
                                     .clip(RoundedCornerShape(50))
                                     .background(
-                                        if (isWordSyncEnabled) theme.primaryColor.copy(alpha = 0.25f)
+                                        if (effectiveWordSync) theme.primaryColor.copy(alpha = 0.25f)
                                         else Color.White.copy(alpha = 0.08f)
                                     )
                                     .border(
                                         1.dp,
-                                        if (isWordSyncEnabled) theme.primaryColor
+                                        if (effectiveWordSync) theme.primaryColor
                                         else Color.White.copy(alpha = 0.2f),
                                         RoundedCornerShape(50)
                                     )
-                                    .clickable { viewModel.toggleWordByWordSync() }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .clickable {
+                                        if (isWordSyncUnavailableForSong || lyricsList.isEmpty()) {
+                                            val now = android.os.SystemClock.elapsedRealtime()
+                                            if (now - lastDashLockTapMs <= 1800L) {
+                                                dashLockTapCount += 1
+                                            } else {
+                                                dashLockTapCount = 1
+                                            }
+                                            lastDashLockTapMs = now
+                                            if (dashLockTapCount >= 2) {
+                                                showDashWordSyncUnavailableLine = true
+                                                dashWordSyncTrigger += 1
+                                            }
+                                        } else if (!isPremiumActive) {
+                                            onRequireUnlock(PremiumCatalog.FEATURE_WORD_BY_WORD)
+                                        } else {
+                                            viewModel.toggleWordByWordSync()
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
                                     .testTag("dashboard_word_sync_shortcut"),
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.SpatialAudio,
+                                    imageVector = if (showWordSyncLock) Icons.Default.Lock else Icons.Default.SpatialAudio,
                                     contentDescription = "Word-by-Word Sync",
-                                    tint = if (isWordSyncEnabled) theme.primaryColor else Color.White.copy(alpha = 0.75f),
+                                    tint = if (effectiveWordSync) theme.primaryColor else Color.White.copy(alpha = 0.75f),
                                     modifier = Modifier.size(13.dp)
                                 )
-                                Spacer(modifier = Modifier.width(3.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = if (isWordSyncEnabled) "Word" else "Line",
-                                    fontSize = 10.sp,
+                                    text = if (effectiveWordSync) "Word Sync" else "Line Sync",
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.ExtraBold,
-                                    color = if (isWordSyncEnabled) theme.primaryColor else Color.White,
-                                    maxLines = 1
+                                    color = if (effectiveWordSync) theme.primaryColor else Color.White,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -1551,7 +1852,7 @@ fun DashboardTab(
                                     if (isLoading) {
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(28.dp),
-                                            color = Color(0xFF00E5FF),
+                                            color = theme.primaryColor,
                                             strokeWidth = 2.5.dp
                                         )
                                         Spacer(modifier = Modifier.height(10.dp))
@@ -1563,10 +1864,11 @@ fun DashboardTab(
                                             textAlign = TextAlign.Center
                                         )
                                     } else {
+                                        val altBtnFg = theme.primaryColor.contrastForeground()
                                         Icon(
                                             imageVector = Icons.Default.SearchOff,
                                             contentDescription = "No lyrics found",
-                                            tint = Color(0xFF00E5FF),
+                                            tint = theme.primaryColor,
                                             modifier = Modifier.size(32.dp)
                                         )
                                         Spacer(modifier = Modifier.height(8.dp))
@@ -1590,8 +1892,8 @@ fun DashboardTab(
                                         Button(
                                             onClick = { showReSearchDialog = true },
                                             colors = ButtonDefaults.buttonColors(
-                                                containerColor = Color(0xFF00E5FF),
-                                                contentColor = Color.Black
+                                                containerColor = theme.primaryColor,
+                                                contentColor = altBtnFg
                                             ),
                                             shape = RoundedCornerShape(12.dp),
                                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -1600,13 +1902,13 @@ fun DashboardTab(
                                             Icon(
                                                 imageVector = Icons.Default.Search,
                                                 contentDescription = "Search Alternate Lyrics",
-                                                tint = Color.Black,
+                                                tint = altBtnFg,
                                                 modifier = Modifier.size(16.dp)
                                             )
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Text(
                                                 text = "Search Alternate Lyrics",
-                                                color = Color.Black,
+                                                color = altBtnFg,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 11.5.sp,
                                                 fontFamily = FontFamily.SansSerif,
@@ -1629,37 +1931,254 @@ fun DashboardTab(
                                     displayStyle = settings.displayStyle,
                                     isPlaying = isPlaying,
                                     showTranslationEnabled = settings.showTranslation,
-                                    isAllCaps = settings.isAllCapsLyrics
+                                    isAllCaps = settings.isAllCapsLyrics,
+                                    isWordSyncAllowed = isPremiumActive && lyricsList.any { it.words.isNotEmpty() }
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
 
-                        // Passive Live Sync Progress Bar (No seek slider or transport buttons per user requirement)
-                        val fraction = if (duration > 0) (progress.toFloat() / duration).coerceIn(0f, 1f) else 0f
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                        var showDashOutOfSyncHint by remember(title, artist) { mutableStateOf(true) }
+                        LaunchedEffect(title, artist, lyricsList.isNotEmpty()) {
+                            if (lyricsList.isNotEmpty()) {
+                                showDashOutOfSyncHint = true
+                                kotlinx.coroutines.delay(4000L)
+                                showDashOutOfSyncHint = false
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = showDashWordSyncUnavailableLine,
+                            enter = fadeIn(animationSpec = tween(220)) + expandVertically(animationSpec = tween(220)),
+                            exit = fadeOut(animationSpec = tween(240)) + shrinkVertically(animationSpec = tween(240))
                         ) {
-                            Text(formatTime(progress), fontSize = 10.sp, color = Color.White.copy(alpha = 0.65f), fontWeight = FontWeight.SemiBold)
-                            Box(
+                            Surface(
+                                onClick = {
+                                    showDashWordSyncUnavailableLine = false
+                                    dashLockTapCount = 0
+                                },
+                                shape = RoundedCornerShape(50),
+                                color = Color.Black.copy(alpha = 0.55f),
+                                border = BorderStroke(1.dp, theme.secondaryColor.copy(alpha = 0.6f)),
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 10.dp)
-                                    .height(4.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                                    .heightIn(min = 36.dp)
+                                    .testTag("dashboard_word_sync_unavailable_line")
                             ) {
-                                Box(
+                                Row(
                                     modifier = Modifier
-                                        .fillMaxWidth(fraction)
-                                        .fillMaxHeight()
-                                        .background(theme.primaryColor, CircleShape)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "Word sync unavailable",
+                                        tint = theme.secondaryColor,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Word sync unavailable for this song • Playing in Line Sync",
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = lyricsList.isNotEmpty() && showDashOutOfSyncHint && !showDashWordSyncUnavailableLine,
+                            enter = fadeIn(animationSpec = tween(220)) + expandVertically(animationSpec = tween(220)),
+                            exit = fadeOut(animationSpec = tween(300)) + shrinkVertically(animationSpec = tween(300))
+                        ) {
+                            Surface(
+                                onClick = {
+                                    showDashOutOfSyncHint = false
+                                    customReSearchInitialQuery = "$title $artist".trim()
+                                    showReSearchDialog = true
+                                },
+                                shape = RoundedCornerShape(50),
+                                color = Color.Black.copy(alpha = 0.34f),
+                                border = BorderStroke(1.dp, theme.primaryColor.copy(alpha = 0.34f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 6.dp)
+                                    .heightIn(min = 36.dp)
+                                    .testTag("dashboard_wrong_version_search_hint")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.TravelExplore,
+                                        contentDescription = "Search exact version",
+                                        tint = theme.primaryColor,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Out of sync or wrong mix? Tap Re-Search below",
+                                        color = Color.White.copy(alpha = 0.90f),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        if (MediaStateHolder.isExternalStandaloneMode()) {
+                            // External Source (TV / PC / Speaker / Manual Search) Live Sync Scrub + Nudge Controls
+                            val safeDuration = duration.coerceAtLeast(1000L)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "EXTERNAL LIVE SYNC • TAP ANY LINE TO ALIGN",
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.7.sp,
+                                    color = theme.primaryColor
+                                )
+                                Text(
+                                    text = "${formatTime(progress)} / ${formatTime(safeDuration)}",
+                                    fontSize = 9.5.sp,
+                                    color = Color.White.copy(alpha = 0.75f),
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
-                            Text(formatTime(duration), fontSize = 10.sp, color = Color.White.copy(alpha = 0.65f), fontWeight = FontWeight.SemiBold)
+                            Slider(
+                                value = progress.toFloat().coerceIn(0f, safeDuration.toFloat()),
+                                onValueChange = { viewModel.seekTo(it.toLong()) },
+                                valueRange = 0f..safeDuration.toFloat(),
+                                colors = SliderDefaults.colors(
+                                    thumbColor = theme.primaryColor,
+                                    activeTrackColor = theme.primaryColor,
+                                    inactiveTrackColor = Color.White.copy(alpha = 0.16f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("dashboard_external_seek_slider")
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val ctrlFg = theme.primaryColor.contrastForeground()
+                                OutlinedButton(
+                                    onClick = { viewModel.restartPlayback() },
+                                    modifier = Modifier.weight(0.95f).heightIn(min = 42.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp),
+                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.22f)),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("0:00", fontSize = 10.5.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.nudgePlayback(-5000L) },
+                                    modifier = Modifier.weight(0.9f).heightIn(min = 42.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp),
+                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.22f)),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("-5s", fontSize = 10.5.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.nudgePlayback(-1000L) },
+                                    modifier = Modifier.weight(0.9f).heightIn(min = 42.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp),
+                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.22f)),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("-1s", fontSize = 10.5.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                                Button(
+                                    onClick = { viewModel.togglePlayPause() },
+                                    modifier = Modifier
+                                        .weight(1.35f)
+                                        .heightIn(min = 42.dp)
+                                        .testTag("dashboard_external_play_pause_btn"),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = theme.primaryColor,
+                                        contentColor = ctrlFg
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = if (isPlaying) "Pause" else "Play",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = if (isPlaying) "Pause" else "Play",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.nudgePlayback(1000L) },
+                                    modifier = Modifier.weight(0.9f).heightIn(min = 42.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp),
+                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.22f)),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("+1s", fontSize = 10.5.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                                OutlinedButton(
+                                    onClick = { viewModel.nudgePlayback(5000L) },
+                                    modifier = Modifier.weight(0.9f).heightIn(min = 42.dp),
+                                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp),
+                                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.22f)),
+                                    shape = RoundedCornerShape(10.dp)
+                                ) {
+                                    Text("+5s", fontSize = 10.5.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                            }
+                        } else {
+                            // Passive Live Sync Progress Bar when synced to a phone music player
+                            val fraction = if (duration > 0) (progress.toFloat() / duration).coerceIn(0f, 1f) else 0f
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(formatTime(progress), fontSize = 10.sp, color = Color.White.copy(alpha = 0.65f), fontWeight = FontWeight.SemiBold)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(horizontal = 10.dp)
+                                        .height(4.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.12f))
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(fraction)
+                                            .fillMaxHeight()
+                                            .background(theme.primaryColor, CircleShape)
+                                    )
+                                }
+                                Text(formatTime(duration), fontSize = 10.sp, color = Color.White.copy(alpha = 0.65f), fontWeight = FontWeight.SemiBold)
+                            }
                         }
                     }
                 }
@@ -1678,7 +2197,15 @@ fun DashboardTab(
                 .padding(bottom = 14.dp)
                 .testTag("ambient_recognition_card"),
             colors = CardDefaults.cardColors(containerColor = dynamicCardBg),
-            border = BorderStroke(1.2.dp, Color(0xFF00E5FF).copy(alpha = 0.5f)),
+            border = BorderStroke(
+                1.2.dp,
+                Brush.linearGradient(
+                    listOf(
+                        theme.primaryColor.copy(alpha = 0.65f),
+                        theme.secondaryColor.copy(alpha = 0.55f)
+                    )
+                )
+            ),
             shape = RoundedCornerShape(20.dp)
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
@@ -1718,6 +2245,7 @@ fun DashboardTab(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
+                val captureStatusText by com.example.service.AudioCaptureService.captureStatusText.collectAsStateWithLifecycle()
                 if (isListeningToAmbient) {
                     val listeningAmps = (ambientRecognitionState as? com.example.service.RecognitionState.Listening)?.waveformAmplitudes ?: emptyList()
                     Column(
@@ -1735,14 +2263,16 @@ fun DashboardTab(
                                 modifier = Modifier
                                     .size(10.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFF00E5FF))
+                                    .background(theme.primaryColor)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Song Identifier: Listening to music around you...",
+                                text = captureStatusText.ifBlank { "Song Identifier: Listening to music around you..." },
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = Color.White
+                                color = Color.White,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
 
@@ -1762,7 +2292,7 @@ fun DashboardTab(
                                             .width(4.dp)
                                             .height((amp * 32f).coerceIn(4f, 32f).dp)
                                             .clip(RoundedCornerShape(2.dp))
-                                            .background(Color(0xFF00E5FF))
+                                            .background(theme.primaryColor)
                                     )
                                 }
                             } else {
@@ -1770,9 +2300,9 @@ fun DashboardTab(
                                     Box(
                                         modifier = Modifier
                                             .width(4.dp)
-                                            .height((6 + (i % 5) * 5).dp)
+                                            .height((6 + (i % 5) * 4).dp)
                                             .clip(RoundedCornerShape(2.dp))
-                                            .background(Color(0xFF00E5FF).copy(alpha = 0.6f))
+                                            .background(theme.primaryColor.copy(alpha = 0.5f))
                                     )
                                 }
                             }
@@ -1790,6 +2320,64 @@ fun DashboardTab(
                         }
                     }
                 } else {
+                    if (ambientRecognitionState is com.example.service.RecognitionState.Error) {
+                        val errMsg = (ambientRecognitionState as com.example.service.RecognitionState.Error).message
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0x28FF7043),
+                            border = BorderStroke(1.dp, Color(0xFFFF8A65).copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                                .testTag("recognition_error_banner")
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = "Song Identifier: $errMsg",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFFFCCBC),
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            viewModel.clearRecognitionError()
+                                            onLaunchAmbientListening()
+                                        },
+                                        modifier = Modifier.heightIn(min = 42.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        border = BorderStroke(1.dp, theme.primaryColor)
+                                    ) {
+                                        Text("Try Again", fontSize = 11.sp, color = theme.primaryColor, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            viewModel.clearRecognitionError()
+                                            customReSearchInitialQuery = "${inputSongName.trim()} ${inputArtistName.trim()}".trim()
+                                            showReSearchDialog = true
+                                        },
+                                        modifier = Modifier.heightIn(min = 42.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f))
+                                    ) {
+                                        Text("Search Song / Lyric", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                                    }
+                                    TextButton(
+                                        onClick = { viewModel.clearRecognitionError() },
+                                        modifier = Modifier.heightIn(min = 42.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Dismiss", fontSize = 11.sp, color = Color.White.copy(alpha = 0.72f), maxLines = 1, softWrap = false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    val idBtnFg = theme.primaryColor.contrastForeground()
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1804,8 +2392,8 @@ fun DashboardTab(
                             shape = RoundedCornerShape(14.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF00E5FF),
-                                contentColor = Color.Black
+                                containerColor = theme.primaryColor,
+                                contentColor = idBtnFg
                             )
                         ) {
                             Row(
@@ -1816,14 +2404,14 @@ fun DashboardTab(
                                 Icon(
                                     imageVector = Icons.Default.GraphicEq,
                                     contentDescription = "Song Identifier",
-                                    tint = Color.Black,
+                                    tint = idBtnFg,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column(verticalArrangement = Arrangement.Center) {
                                     Text(
                                         text = "Song Identifier",
-                                        color = Color.Black,
+                                        color = idBtnFg,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 12.sp,
                                         lineHeight = 14.sp,
@@ -1834,7 +2422,7 @@ fun DashboardTab(
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = "Identify Songs Nearby",
-                                        color = Color.Black.copy(alpha = 0.8f),
+                                        color = idBtnFg.copy(alpha = 0.82f),
                                         fontWeight = FontWeight.Medium,
                                         fontSize = 9.5.sp,
                                         lineHeight = 12.sp,
@@ -1846,7 +2434,7 @@ fun DashboardTab(
                             }
                         }
 
-                        // Solution 2: Re-Search Lyrics Button (Search again if incorrect/short/unsynced)
+                        // Solution 2: Re-Search Lyrics Button (Search again if incorrect/short/unsynced/remix)
                         OutlinedButton(
                             onClick = {
                                 showReSearchDialog = true
@@ -1857,9 +2445,9 @@ fun DashboardTab(
                                 .testTag("research_lyrics_options_button"),
                             shape = RoundedCornerShape(14.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                            border = BorderStroke(1.5.dp, Color(0xFF00E5FF)),
+                            border = BorderStroke(1.5.dp, theme.primaryColor),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = Color(0xFF071F2B)
+                                containerColor = androidx.compose.ui.graphics.lerp(Color(0xFF080C14), theme.backgroundColor, 0.70f)
                             )
                         ) {
                             Row(
@@ -1870,7 +2458,7 @@ fun DashboardTab(
                                 Icon(
                                     imageVector = Icons.Default.Search,
                                     contentDescription = "Re-Search Lyrics",
-                                    tint = Color(0xFF00E5FF),
+                                    tint = theme.primaryColor,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -1887,8 +2475,8 @@ fun DashboardTab(
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
-                                        text = "Fix Short / Unsynced",
-                                        color = Color(0xFF00E5FF),
+                                        text = "Find Exact Mix / Sync",
+                                        color = theme.primaryColor,
                                         fontWeight = FontWeight.Medium,
                                         fontSize = 9.5.sp,
                                         lineHeight = 12.sp,
@@ -1904,7 +2492,7 @@ fun DashboardTab(
             }
         }
 
-        // SONG LYRICS SEARCH BAR
+        // SONG LYRICS SEARCH BAR (Also supports TV / PC / External Speaker Live Sync)
         Card(
             modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
             colors = CardDefaults.cardColors(containerColor = Color.Black.copy(alpha = 0.35f)),
@@ -1913,13 +2501,32 @@ fun DashboardTab(
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
-                    text = "SEARCH & FETCH LYRICS",
+                    text = "MANUAL SEARCH & EXTERNAL LIVE SYNC",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.2.sp,
                     color = theme.primaryColor
                 )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Listening on TV, PC, or speaker? Search a song and tap any lyric line to align & play live.",
+                    fontSize = 10.sp,
+                    color = Color.White.copy(alpha = 0.6f)
+                )
                 Spacer(modifier = Modifier.height(8.dp))
+                val manualSearchKeyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+                val runManualSongSearch = {
+                    if (inputSongName.isBlank()) {
+                        Toast.makeText(context, "Please enter a song title", Toast.LENGTH_SHORT).show()
+                    } else {
+                        manualSearchKeyboard?.hide()
+                        val titleSearch = inputSongName.trim()
+                        val artistSearch = inputArtistName.trim()
+                        val durationMs = (inputDurationSecs.toLongOrNull() ?: 180L) * 1000L
+                        viewModel.simulatePlaybackChange(titleSearch, artistSearch, durationMs)
+                        Toast.makeText(context, "Searching & starting live sync for '$titleSearch'...", Toast.LENGTH_SHORT).show()
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1927,9 +2534,15 @@ fun DashboardTab(
                     OutlinedTextField(
                         value = inputSongName,
                         onValueChange = { inputSongName = it },
-                        placeholder = { Text("Track Title (e.g. Midnight Echoes)", fontSize = 11.5.sp, color = Color.Gray) },
-                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("Song Title or Lyric...", fontSize = 11.5.sp, color = Color.Gray) },
+                        modifier = Modifier.weight(1f).testTag("manual_search_title_input"),
                         singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Search
+                        ),
+                        keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                            onSearch = { runManualSongSearch() }
+                        ),
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = theme.primaryColor,
@@ -1941,9 +2554,15 @@ fun DashboardTab(
                     OutlinedTextField(
                         value = inputArtistName,
                         onValueChange = { inputArtistName = it },
-                        placeholder = { Text("Artist (e.g. Luna Waves)", fontSize = 11.5.sp, color = Color.Gray) },
-                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("Artist (Optional)", fontSize = 11.5.sp, color = Color.Gray) },
+                        modifier = Modifier.weight(1f).testTag("manual_search_artist_input"),
                         singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            imeAction = androidx.compose.ui.text.input.ImeAction.Search
+                        ),
+                        keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                            onSearch = { runManualSongSearch() }
+                        ),
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = theme.primaryColor,
@@ -1955,30 +2574,39 @@ fun DashboardTab(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
                 val searchFg = theme.primaryColor.contrastForeground()
-                Button(
-                    onClick = {
-                        if (inputSongName.isBlank()) {
-                            Toast.makeText(context, "Please enter a track title", Toast.LENGTH_SHORT).show()
-                        } else {
-                            val titleSearch = inputSongName.trim()
-                            val artistSearch = inputArtistName.trim().ifBlank { "Unknown Artist" }
-                            val durationMs = (inputDurationSecs.toLongOrNull() ?: 180L) * 1000L
-                            viewModel.simulatePlaybackChange(titleSearch, artistSearch, durationMs)
-                            Toast.makeText(context, "Searching & fetching lyrics for '$titleSearch'...", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = theme.primaryColor,
-                        contentColor = searchFg
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    shape = RoundedCornerShape(12.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Search, contentDescription = "Search", tint = searchFg, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Search & Load Synced Lyrics", color = searchFg, fontWeight = FontWeight.Bold, fontSize = 12.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Button(
+                        onClick = { runManualSongSearch() },
+                        modifier = Modifier.weight(1.35f).heightIn(min = 46.dp).testTag("manual_search_load_button"),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = theme.primaryColor,
+                            contentColor = searchFg
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Search, contentDescription = "Search", tint = searchFg, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("Load Synced Lyrics", color = searchFg, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val typed = "${inputSongName.trim()} ${inputArtistName.trim()}".trim()
+                            customReSearchInitialQuery = typed.ifBlank { "$title $artist".trim() }
+                            showReSearchDialog = true
+                        },
+                        modifier = Modifier.weight(1f).heightIn(min = 46.dp).testTag("manual_search_browse_versions_button"),
+                        border = BorderStroke(1.dp, theme.primaryColor.copy(alpha = 0.65f)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Pick Version", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -2061,23 +2689,23 @@ fun DashboardTab(
                 val isCurrentlyActive = title.trim().lowercase() == favorite.title.trim().lowercase() &&
                         artist.trim().lowercase() == favorite.artist.trim().lowercase()
 
-                Button(
+                Surface(
                     onClick = {
                         viewModel.playFavoriteLocally(favorite.artist, favorite.title, favorite.timedLyricsRaw)
                         Toast.makeText(context, "Playing '${favorite.title}' fully offline!", Toast.LENGTH_SHORT).show()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (isCurrentlyActive) theme.primaryColor.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.04f)
-                    ),
-                    border = BorderStroke(1.dp, if (isCurrentlyActive) theme.primaryColor else Color.White.copy(alpha = 0.05f)),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        .padding(vertical = 4.dp)
+                        .heightIn(min = 60.dp),
+                    color = if (isCurrentlyActive) theme.primaryColor.copy(alpha = 0.20f) else Color.White.copy(alpha = 0.04f),
+                    border = BorderStroke(1.dp, if (isCurrentlyActive) theme.primaryColor else Color.White.copy(alpha = 0.08f)),
+                    shape = RoundedCornerShape(12.dp)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2103,8 +2731,8 @@ fun DashboardTab(
                                 )
                                 Text(
                                     text = favorite.artist,
-                                    color = Color.White.copy(alpha = 0.6f),
-                                    fontSize = 11.sp,
+                                    color = Color.White.copy(alpha = 0.65f),
+                                    fontSize = 11.5.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -2127,12 +2755,12 @@ fun DashboardTab(
                                     viewModel.toggleFavorite(favorite.artist, favorite.title, emptyList())
                                     Toast.makeText(context, "Removed '${favorite.title}' from favorites", Toast.LENGTH_SHORT).show()
                                 },
-                                modifier = Modifier.size(40.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Delete,
                                     contentDescription = "Remove favorite",
-                                    tint = Color.White.copy(alpha = 0.6f),
+                                    tint = Color.White.copy(alpha = 0.65f),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -2159,7 +2787,8 @@ fun ScrollingLyricsList(
     displayStyle: String = "Simple",
     isPlaying: Boolean = true,
     showTranslationEnabled: Boolean = false,
-    isAllCaps: Boolean = false
+    isAllCaps: Boolean = false,
+    isWordSyncAllowed: Boolean = true
 ) {
     val inactiveWeight = when {
         fontWeight.weight >= FontWeight.ExtraBold.weight -> FontWeight.Bold
@@ -2214,39 +2843,16 @@ fun ScrollingLyricsList(
     // Animatable vertical scroll offset target for smooth spring/tween centering
     val centerAnimatable = remember { androidx.compose.animation.core.Animatable(0f) }
 
-    // Detect user manual scrolling to pause auto-center temporarily
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress) {
-            isUserInteracting = true
-        } else {
-            delay(3500) // Resume auto centering after 3.5s of user inactivity
-            isUserInteracting = false
-        }
-    }
-
-    // Auto-scroll mechanism to center active lyric line vertically on playback or seeks.
-    LaunchedEffect(activeIndex, lyricsList.size, isUserInteracting) {
-        if (lyricsList.isNotEmpty() && activeIndex in lyricsList.indices && !isUserInteracting) {
-            try {
-                val maxIdx = (lyricsList.size - 1).coerceAtLeast(0)
-                val targetIndex = activeIndex.coerceIn(0, maxIdx)
-                val viewportHeightPx = listState.layoutInfo.viewportSize.height
-                val targetOffset = if (viewportHeightPx > 0) {
-                    val itemInfo = listState.layoutInfo.visibleItemsInfo.find { it.index == targetIndex }
-                    val itemSizePx = itemInfo?.size ?: with(density) { 90.dp.roundToPx() }
-                    (viewportHeightPx / 2) - (itemSizePx / 2)
-                } else {
-                    with(density) { 160.dp.roundToPx() }
+    // Detect user manual drag gestures to pause auto-center temporarily without cancelling programmatic scroll
+    LaunchedEffect(listState.interactionSource) {
+        listState.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is DragInteraction.Start -> isUserInteracting = true
+                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                    delay(3000)
+                    isUserInteracting = false
                 }
-
-                // If user seeked far away (> 6 items), jump instantly to avoid animating through dozens of items
-                val firstVisible = listState.firstVisibleItemIndex
-                if (kotlin.math.abs(targetIndex - firstVisible) > 6) {
-                    listState.scrollToItem(targetIndex, -targetOffset)
-                } else {
-                    listState.animateScrollToItem(targetIndex, -targetOffset)
-                }
-            } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -2256,6 +2862,56 @@ fun ScrollingLyricsList(
     val isWordSyncEnabled by MediaStateHolder.isWordByWordSync.collectAsState()
     val effectiveShowTranslation = showTranslationState || showTranslationEnabled
 
+    val activeItemSizePx by remember(activeIndex) {
+        derivedStateOf {
+            listState.layoutInfo.visibleItemsInfo.find { it.index == activeIndex }?.size ?: 0
+        }
+    }
+    val viewportHeightPx by remember {
+        derivedStateOf { listState.layoutInfo.viewportSize.height }
+    }
+    val beforePaddingPx by remember {
+        derivedStateOf { listState.layoutInfo.beforeContentPadding }
+    }
+
+    // Auto-scroll mechanism to center active lyric line vertically on playback or seeks.
+    LaunchedEffect(
+        activeIndex,
+        lyricsList.size,
+        isUserInteracting,
+        activeItemSizePx,
+        viewportHeightPx,
+        beforePaddingPx,
+        lyricsLayout,
+        effectiveShowTranslation,
+        showMeaningState,
+        useNativeScriptState,
+        isWordSyncEnabled
+    ) {
+        if (lyricsList.isNotEmpty() && activeIndex in lyricsList.indices && !isUserInteracting && viewportHeightPx > 0) {
+            try {
+                val maxIdx = (lyricsList.size - 1).coerceAtLeast(0)
+                val targetIndex = activeIndex.coerceIn(0, maxIdx)
+                val itemInfo = listState.layoutInfo.visibleItemsInfo.find { it.index == targetIndex }
+                val itemSizePx = itemInfo?.size ?: with(density) { 90.dp.roundToPx() }
+                val resolvedBeforePad = if (beforePaddingPx > 0) beforePaddingPx else viewportHeightPx / 2
+                val scrollOffset = com.example.ui.components.computeCenterScrollOffsetPx(
+                    viewportHeightPx = viewportHeightPx,
+                    beforeContentPaddingPx = resolvedBeforePad,
+                    itemSizePx = itemSizePx
+                )
+
+                // If user seeked far away (> 6 items), jump instantly to avoid animating through dozens of items
+                val firstVisible = listState.firstVisibleItemIndex
+                if (kotlin.math.abs(targetIndex - firstVisible) > 6) {
+                    listState.scrollToItem(targetIndex, scrollOffset)
+                } else {
+                    listState.animateScrollToItem(targetIndex, scrollOffset)
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
     if (lyricsLayout == "Horizontal Single") {
         // Render single horizontal layout with seamless Compose cross-fade transition
         Box(
@@ -2264,6 +2920,7 @@ fun ScrollingLyricsList(
         ) {
             AnimatedContent(
                 targetState = activeIndex,
+                contentAlignment = Alignment.Center,
                 transitionSpec = {
                     (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
                      slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
@@ -2340,7 +2997,8 @@ fun ScrollingLyricsList(
         }
     } else {
         // Vertical Scroll layouts with Re-center Sync floating pill
-        Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val verticalCenterPad = com.example.ui.components.computeLyricsCenterContentPaddingDp(maxHeight)
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -2368,9 +3026,12 @@ fun ScrollingLyricsList(
                         )
                     },
                 verticalArrangement = Arrangement.spacedBy(16.dp),
-                contentPadding = PaddingValues(vertical = 40.dp)
+                contentPadding = PaddingValues(vertical = verticalCenterPad)
             ) {
-                itemsIndexed(lyricsList) { idx, line ->
+                itemsIndexed(
+                    items = lyricsList,
+                    key = { idx, line -> "${idx}_${line.timeMs}_${line.text.hashCode()}" }
+                ) { idx, line ->
                     val isActive = idx == activeIndex
                     val isPastValue = idx < activeIndex
                     
@@ -2457,8 +3118,16 @@ fun ScrollingLyricsList(
                                 shape = RoundedCornerShape(16.dp)
                             )
                             .clickable {
+                                isUserInteracting = false
+                                val isExt = MediaStateHolder.isExternalStandaloneMode()
                                 MediaStateHolder.syncToLine(line.timeMs)
-                                Toast.makeText(context, "Synced lyrics to this line (${line.timeMs / 1000}s)", Toast.LENGTH_SHORT).show()
+                                val secs = line.timeMs / 1000L
+                                val timeFmt = "%d:%02d".format(secs / 60L, secs % 60L)
+                                Toast.makeText(
+                                    context,
+                                    if (isExt) "Jumped & playing from $timeFmt" else "Synced lyrics to line ($timeFmt)",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         horizontalAlignment = if (lyricsLayout == "Vertical Traditional") Alignment.Start else Alignment.CenterHorizontally
@@ -2474,7 +3143,7 @@ fun ScrollingLyricsList(
                                 modifier = Modifier.padding(bottom = 3.dp)
                             )
                         }
-                        if (isActive && isWordSyncEnabled) {
+                        if (isActive && isWordSyncEnabled && isWordSyncAllowed) {
                             com.example.ui.components.WordByWordLyricLine(
                                 line = line,
                                 displayText = displayText,
@@ -2623,6 +3292,8 @@ fun AestheticsTab(
     onRequireUnlock: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
+    val auraColors by viewModel.auraColors.collectAsStateWithLifecycle()
 
     Column(
         modifier = Modifier
@@ -2643,7 +3314,18 @@ fun AestheticsTab(
             color = Color.White.copy(alpha = 0.5f)
         )
 
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(16.dp))
+
+        AestheticsLiveStagePreviewCard(
+            theme = theme,
+            settings = settings,
+            customFontFamily = customFontFamily,
+            isPlaying = isPlaying,
+            auraColors = auraColors,
+            isPremiumActive = isPremiumActive
+        )
+
+        Spacer(modifier = Modifier.height(20.dp))
 
         // Dynamic playlists theme toggles
         Card(
@@ -2692,12 +3374,17 @@ fun AestheticsTab(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 LYRICS_THEMES.forEach { preset ->
                     val isSelected = settings.selectedTheme == preset.name
+                    val isLockedTheme = !isPremiumActive && !PremiumCatalog.isThemeFree(preset.name)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                viewModel.updateTheme(preset.name)
-                                Toast.makeText(context, "Preset applied: ${preset.name}", Toast.LENGTH_SHORT).show()
+                                if (isLockedTheme) {
+                                    onRequireUnlock(PremiumCatalog.FEATURE_PREMIUM_THEMES)
+                                } else {
+                                    viewModel.updateTheme(preset.name)
+                                    Toast.makeText(context, "Preset applied: ${preset.name}", Toast.LENGTH_SHORT).show()
+                                }
                             }
                             .border(
                                 1.5.dp,
@@ -2720,7 +3407,12 @@ fun AestheticsTab(
                         Spacer(modifier = Modifier.width(16.dp))
 
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(preset.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(preset.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                if (isLockedTheme) {
+                                    ProLockBadge(primaryColor = theme.primaryColor)
+                                }
+                            }
                             Text(if (preset.isOledBlack) "OLED Optimized" else "Ambient Glow", color = Color.Gray, fontSize = 11.sp)
                         }
 
@@ -2792,132 +3484,191 @@ fun AestheticsTab(
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Quick ALL CAPS Typography Formatting Toggle
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.03f)),
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, if (settings.isAllCapsLyrics) theme.primaryColor.copy(alpha = 0.4f) else Color.White.copy(alpha = 0.06f))
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text("ALL CAPS Lyrics Display", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.5.sp)
-                    Text("Forces all lyrics in the main stage, floating overlay, and AOD to render in UPPERCASE.", fontSize = 11.sp, color = Color.LightGray.copy(alpha = 0.6f))
-                }
-                Switch(
-                    checked = settings.isAllCapsLyrics,
-                    onCheckedChange = { viewModel.updateAllCapsLyrics(it) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = theme.primaryColor,
-                        checkedTrackColor = theme.primaryColor.copy(alpha = 0.35f)
-                    ),
-                    modifier = Modifier.testTag("all_caps_switch_typography")
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(20.dp))
-
-        // Screen Savers Ambient Section
-        // Screen Savers Ambient Section
+        // Screen Savers Ambient Section (2-column graphical effect cards)
         Text("Real-Time Audio Waveform & Canvas Visualizers", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 14.sp)
-        Text("Interactive, procedural Canvas engines reacting dynamically to audio waveform frequencies and playback.", fontSize = 11.sp, color = Color.Gray)
+        Text("Interactive waveform and procedural canvas effects rendered inside the Live Lyrics Stage, Home Lyrics Panel & Synced OLED AOD.", fontSize = 11.5.sp, color = Color.LightGray.copy(alpha = 0.72f))
         Spacer(modifier = Modifier.height(10.dp))
 
         val saversConfigs = listOf(
-            "Neon Audio Waveform",
-            "Radial Equalizer Pulse",
-            "Symmetric Studio Bars",
-            "Liquid Audio Plasma",
-            "Cyber Warp Grid",
-            "Falling Celestial Comets",
-            "Iridescent Floating Bubbles",
-            "Cosmic Star Showers",
-            "Purple Aurora Waves",
-            "Retro Starfield",
-            "Cyberpunk Matrix Rain",
-            "Bokeh Particle Drift",
-            "Cosmic Space-Dust Particles",
-            "None"
+            "Neon Audio Waveform" to "Audio Sync",
+            "Radial Equalizer Pulse" to "360° Pulse",
+            "Symmetric Studio Bars" to "Spectrum",
+            "Liquid Audio Plasma" to "Fluid Silk",
+            "Cyber Warp Grid" to "3D Horizon",
+            "Falling Celestial Comets" to "Light Trails",
+            "Iridescent Floating Bubbles" to "Prism Orbs",
+            "Cosmic Star Showers" to "Starlight",
+            "Purple Aurora Waves" to "Aurora",
+            "Retro Starfield" to "Warp Field",
+            "Cyberpunk Matrix Rain" to "Code Rain",
+            "Bokeh Particle Drift" to "Lens Bokeh",
+            "Cosmic Space-Dust Particles" to "Nebula Dust",
+            "None" to "Disabled"
         )
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            saversConfigs.forEach { saver ->
-                val isSelected = settings.screenSaver == saver
+            saversConfigs.chunked(2).forEach { rowSavers ->
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(1.dp, if (isSelected) theme.primaryColor else Color.Transparent, RoundedCornerShape(10.dp))
-                        .background(if (isSelected) theme.primaryColor.copy(alpha = 0.1f) else Color.White.copy(alpha = 0.03f))
-                        .clickable {
-                            viewModel.updateScreenSaver(saver)
-                        }
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = when (saver) {
-                            "Neon Audio Waveform" -> Icons.Default.GraphicEq
-                            "Radial Equalizer Pulse" -> Icons.Default.Album
-                            "Symmetric Studio Bars" -> Icons.Default.BarChart
-                            "Liquid Audio Plasma" -> Icons.Default.BlurOn
-                            "Cyber Warp Grid" -> Icons.Default.GridOn
-                            "Falling Celestial Comets" -> Icons.Default.Brightness7
-                            "Iridescent Floating Bubbles" -> Icons.Default.BubbleChart
-                            "Cosmic Star Showers" -> Icons.Default.Shower
-                            "None" -> Icons.Default.Close
-                            "Purple Aurora Waves" -> Icons.Default.Waves
-                            "Retro Starfield" -> Icons.Default.Star
-                            "Cyberpunk Matrix Rain" -> Icons.Default.Grain
-                            "Cosmic Space-Dust Particles" -> Icons.Default.AutoAwesome
-                            else -> Icons.Default.Equalizer
-                        },
-                        contentDescription = null,
-                        tint = if (isSelected) theme.primaryColor else Color.Gray
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = saver,
-                        color = if (isSelected) theme.primaryColor else Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    rowSavers.forEach { (saver, categoryTag) ->
+                        val isSelected = settings.screenSaver == saver
+                        val isLockedSaver = !isPremiumActive && !PremiumCatalog.isVisualizerFree(saver)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 58.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .border(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f),
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .background(
+                                    Brush.linearGradient(
+                                        colors = listOf(
+                                            if (isSelected) theme.primaryColor.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.03f),
+                                            if (isSelected) theme.secondaryColor.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.18f)
+                                        )
+                                    )
+                                )
+                                .clickable {
+                                    if (isLockedSaver) {
+                                        onRequireUnlock(PremiumCatalog.FEATURE_LUXURY_VISUALIZERS)
+                                    } else {
+                                        viewModel.updateScreenSaver(saver)
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            EffectMiniCanvasBadge(
+                                effectKey = saver,
+                                primaryColor = theme.primaryColor,
+                                secondaryColor = theme.secondaryColor,
+                                isSelected = isSelected
+                            )
+                            Spacer(modifier = Modifier.width(9.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = saver,
+                                    color = if (isSelected) Color.White else Color.White.copy(alpha = 0.92f),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    lineHeight = 13.sp,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = categoryTag,
+                                        color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.45f),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (isLockedSaver) {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = "Pro Visualizer",
+                                            tint = theme.primaryColor,
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (rowSavers.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
                 }
             }
         }
 
         Spacer(modifier = Modifier.height(20.dp))
 
-        // Panel Ambient Background Glow Presets (Dashboard Stage Layer)
-        Text("Lyrics Dashboard Ambient Glow", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 14.sp)
-        Text("Subtle background particles rendered behind the live lyrics panel.", fontSize = 11.sp, color = Color.Gray)
-        Spacer(modifier = Modifier.height(8.dp))
+        // Panel Ambient Background Glow Presets (In-App Lyrics Views)
+        Text("Lyrics Stage & Panel Ambient Effect", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 14.sp)
+        Text("Distinct particle & glow layers rendered behind the live lyrics panel, fullscreen stage, and synced AOD.", fontSize = 11.sp, color = Color.Gray)
+        Spacer(modifier = Modifier.height(10.dp))
         val panelPresets = listOf(
-            listOf("Comets" to "Comets", "Bubbles" to "Bubbles", "Showers" to "Showers", "Pulse" to "Pulse"),
-            listOf("Wave" to "Wave", "Particles" to "Particles", "Embers" to "Embers", "None" to "Off")
+            Triple("Comets", "Comets", "Celestial Trails"),
+            Triple("Bubbles", "Bubbles", "Prism Orbs"),
+            Triple("Showers", "Showers", "Starlight"),
+            Triple("Pulse", "Velvet Aura", "Silk Nebulae"),
+            Triple("Wave", "Harmonic Wave", "Ribbon Glow"),
+            Triple("Particles", "Constellation", "Linked Stars"),
+            Triple("Embers", "Embers", "Rising Sparks"),
+            Triple("None", "Off", "Clean Stage")
         )
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            panelPresets.forEach { rowList ->
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    rowList.forEach { (effectVal, label) ->
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            panelPresets.chunked(2).forEach { rowList ->
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    rowList.forEach { (effectVal, label, subLabel) ->
                         val isSelected = settings.panelBackgroundEffect.equals(effectVal, ignoreCase = true)
-                        OutlinedButton(
-                            onClick = { viewModel.setPanelBackgroundEffect(effectVal) },
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.03f)
-                            ),
-                            border = BorderStroke(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f)),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                        val isLockedEffect = !isPremiumActive && !PremiumCatalog.isPanelEffectFree(effectVal)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 54.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isSelected) theme.primaryColor.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.03f)
+                                )
+                                .border(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f),
+                                    shape = RoundedCornerShape(12.dp)
+                                )
+                                .clickable {
+                                    if (isLockedEffect) {
+                                        onRequireUnlock(PremiumCatalog.FEATURE_LUXURY_VISUALIZERS)
+                                    } else {
+                                        viewModel.setPanelBackgroundEffect(effectVal)
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(label, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                            EffectMiniCanvasBadge(
+                                effectKey = effectVal,
+                                primaryColor = theme.primaryColor,
+                                secondaryColor = theme.secondaryColor,
+                                isSelected = isSelected
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = label,
+                                    color = if (isSelected) Color.White else Color.White.copy(alpha = 0.9f),
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = subLabel,
+                                        color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.45f),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (isLockedEffect) {
+                                        Icon(
+                                            imageVector = Icons.Default.Lock,
+                                            contentDescription = "Pro Stage Effect",
+                                            tint = theme.primaryColor,
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2944,17 +3695,17 @@ fun AestheticsTab(
                 }
                 Button(
                     onClick = { viewModel.updateLyricsLayout(lay) },
-                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.04f),
                         contentColor = if (isSelected) selectedButtonFg else Color.White
                     ),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                 ) {
                     Text(
                         text = displayName,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         color = if (isSelected) selectedButtonFg else Color.White,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -2988,7 +3739,7 @@ fun AestheticsTab(
         Spacer(modifier = Modifier.height(16.dp))
         
         Text("DISPLAY EFFECT", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 14.sp)
-        Text("Animation style for active lyrics.", color = Color.White.copy(alpha = 0.5f), fontSize = 10.sp, modifier = Modifier.padding(bottom = 8.dp))
+        Text("Animation style for active lyrics.", color = Color.White.copy(alpha = 0.55f), fontSize = 11.sp, modifier = Modifier.padding(bottom = 8.dp))
         val displayStyles = listOf("Simple", "Typewriter", "Spotify")
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -2999,17 +3750,17 @@ fun AestheticsTab(
                 val styleLabel = if (style == "Spotify") "Stage Glow" else style
                 Button(
                     onClick = { viewModel.updateDisplayStyle(style) },
-                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.04f),
                         contentColor = if (isSelected) selectedButtonFg else Color.White
                     ),
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                 ) {
                     Text(
                         text = styleLabel,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         color = if (isSelected) selectedButtonFg else Color.White,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -3042,68 +3793,16 @@ fun AestheticsTab(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        Text("Lyrics Font Size: ${settings.lyricsFontSize.toInt()}sp", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.sp)
-        Slider(
-            value = settings.lyricsFontSize.coerceIn(14f, 32f),
-            onValueChange = { viewModel.updateLyricsFontSize(it.coerceIn(14f, 32f)) },
-            valueRange = 14f..32f,
-            colors = SliderDefaults.colors(
-                thumbColor = theme.primaryColor,
-                activeTrackColor = theme.primaryColor
-            )
+        com.example.ui.components.LyricsTypographySettings(
+            fontSize = settings.lyricsFontSize,
+            onFontSizeChanged = { viewModel.updateLyricsFontSize(it) },
+            fontWeightName = settings.lyricsFontWeight,
+            onFontWeightChanged = { viewModel.updateLyricsFontWeight(it) },
+            theme = theme,
+            fontFamily = customFontFamily,
+            isAllCaps = settings.isAllCapsLyrics,
+            onAllCapsChanged = { viewModel.updateAllCapsLyrics(it) }
         )
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Text("Lyrics Font Weight: ${settings.lyricsFontWeight}", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.sp)
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            OverlayThemeConfig.FONT_WEIGHT_OPTIONS.forEach { (name, weight) ->
-                val isSelected = settings.lyricsFontWeight.equals(name, ignoreCase = true)
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.05f))
-                        .border(
-                            1.dp,
-                            if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.1f),
-                            RoundedCornerShape(8.dp)
-                        )
-                        .clickable { viewModel.updateLyricsFontWeight(name) }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = "Aa",
-                            fontWeight = weight,
-                            fontFamily = customFontFamily,
-                            fontSize = 13.sp,
-                            color = if (isSelected) selectedButtonFg else Color.White
-                        )
-                        Text(
-                            text = when (name) {
-                                "Normal" -> "Norm"
-                                "Medium" -> "Med"
-                                "SemiBold" -> "Semi"
-                                "Bold" -> "Bold"
-                                "ExtraBold" -> "Heavy"
-                                "Black" -> "Black"
-                                else -> name
-                            },
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isSelected) selectedButtonFg else Color.LightGray.copy(alpha = 0.8f)
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -3125,6 +3824,8 @@ fun OverlayTab(
     isSimulatedActive: Boolean,
     onToggleSimulated: (Boolean) -> Unit,
     hasOverlayPermission: Boolean = true,
+    isPremiumActive: Boolean = false,
+    onRequireUnlock: (String) -> Unit = {},
     onLaunchFloatingBubble: () -> Unit = {},
     onRequestOverlayDirectly: () -> Unit = {}
 ) {
@@ -3348,7 +4049,7 @@ fun OverlayTab(
         Spacer(modifier = Modifier.height(28.dp))
 
         // ==========================================
-        // PRO TIER ADVANCED OVERLAY FEATURES
+        // 2. COLORS & GHOST-LOCK APPEARANCE
         // ==========================================
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -3359,30 +4060,30 @@ fun OverlayTab(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.weight(1f).padding(end = 8.dp)
             ) {
-                Icon(Icons.Default.Palette, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.Palette, contentDescription = null, tint = theme.primaryColor, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "2. VISUAL APPEARANCE",
+                    text = "2. COLORS & GHOST-LOCK",
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 1.2.sp,
-                    color = Color(0xFFFFD700),
+                    color = theme.primaryColor,
                     fontFamily = FontFamily.SansSerif,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             Surface(
-                color = Color(0xFFFFD700).copy(alpha = 0.18f),
+                color = theme.primaryColor.copy(alpha = 0.15f),
                 shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, Color(0xFFFFD700).copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, theme.primaryColor.copy(alpha = 0.4f)),
                 modifier = Modifier.wrapContentWidth()
             ) {
                 Text(
-                    text = "VISUALS & COLORS",
+                    text = "GHOST-LOCK & HEX",
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Black,
-                    color = Color(0xFFFFD700),
+                    color = theme.primaryColor,
                     fontFamily = FontFamily.SansSerif,
                     maxLines = 1,
                     softWrap = false,
@@ -3393,19 +4094,19 @@ fun OverlayTab(
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = "Ghost-lock colors, active hex palette, acrylic frosted glass backgrounds, and drop shadows.",
-            fontSize = 11.sp,
-            color = Color.White.copy(alpha = 0.6f),
+            fontSize = 11.5.sp,
+            color = Color.LightGray.copy(alpha = 0.72f),
             lineHeight = 15.sp
         )
 
         Spacer(modifier = Modifier.height(14.dp))
 
-        // Pro Feature: Touch-Proof Lock & Ghost Lock Configuration Card
+        // Touch-Proof Lock & Ghost Lock Configuration Card
         Card(
             modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = Color(0xFFFFD700).copy(alpha = 0.04f)),
+            colors = CardDefaults.cardColors(containerColor = theme.primaryColor.copy(alpha = 0.05f)),
             shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, Color(0xFFFFD700).copy(alpha = 0.3f))
+            border = BorderStroke(1.dp, theme.primaryColor.copy(alpha = 0.25f))
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 // 1. Primary Overlay Lock Switch
@@ -3416,7 +4117,7 @@ fun OverlayTab(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Lock, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Lock, contentDescription = null, tint = theme.primaryColor, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Lock Floating Panel", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.5.sp)
                         }
@@ -3438,13 +4139,13 @@ fun OverlayTab(
                             }
                         },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFFFFD700),
-                            checkedTrackColor = Color(0xFFFFD700).copy(alpha = 0.5f)
+                            checkedThumbColor = theme.primaryColor,
+                            checkedTrackColor = theme.primaryColor.copy(alpha = 0.4f)
                         )
                     )
                 }
 
-                HorizontalDivider(color = Color(0xFFFFD700).copy(alpha = 0.15f))
+                HorizontalDivider(color = theme.primaryColor.copy(alpha = 0.15f))
 
                 // 2. Fully Invisible Panel When Locked (Ghost Mode) Option
                 Row(
@@ -3453,10 +4154,12 @@ fun OverlayTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Make Panel Fully Invisible When Locked", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Default.VisibilityOff, contentDescription = null, tint = theme.primaryColor, modifier = Modifier.size(16.dp))
+                            Text("Make Panel Invisible When Locked", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f, fill = false))
+                            if (!isPremiumActive) {
+                                ProLockBadge(primaryColor = theme.primaryColor)
+                            }
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
@@ -3468,183 +4171,212 @@ fun OverlayTab(
                     }
 
                     Switch(
-                        checked = settings.isGhostLockEnabled,
-                        onCheckedChange = { viewModel.updateGhostLockEnabled(it) },
+                        checked = settings.isGhostLockEnabled && isPremiumActive,
+                        onCheckedChange = { checked ->
+                            if (checked && !isPremiumActive) {
+                                onRequireUnlock(PremiumCatalog.FEATURE_OVERLAY_PRO)
+                            } else {
+                                viewModel.updateGhostLockEnabled(checked)
+                            }
+                        },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color(0xFFFFD700),
-                            checkedTrackColor = Color(0xFFFFD700).copy(alpha = 0.5f)
+                            checkedThumbColor = theme.primaryColor,
+                            checkedTrackColor = theme.primaryColor.copy(alpha = 0.4f)
                         )
                     )
                 }
 
-                HorizontalDivider(color = Color(0xFFFFD700).copy(alpha = 0.15f))
+                HorizontalDivider(color = theme.primaryColor.copy(alpha = 0.15f))
 
                 // 3. Active Lyrics Color in Hex Format (Easy Configurator)
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Palette, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Active Lyrics Color (Hex Format)", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
-                        }
-
-                        // Live preview color swatch pill
-                        val currentParsedColor = remember(settings.overlayHexColor) {
-                            OverlayThemeConfig.parseHexColor(settings.overlayHexColor)
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = currentParsedColor.copy(alpha = 0.2f),
-                            border = BorderStroke(1.5.dp, currentParsedColor)
+                PremiumFeatureGate(
+                    viewModel = viewModel,
+                    onSubscribeClick = { onRequireUnlock(PremiumCatalog.FEATURE_OVERLAY_PRO) },
+                    title = "Unlock Premium",
+                    description = "Subscribe to AuraLyrics Pro to customize exact hex palettes and custom colors for active floating lyrics.",
+                    featureBadge = "Floating Pro",
+                    theme = theme
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(currentParsedColor)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = settings.overlayHexColor.uppercase(),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = currentParsedColor
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Customize the exact Hex color for active synchronized lyrics in ghost-lock mode or with the Custom Hex palette.",
-                        fontSize = 10.5.sp,
-                        color = Color.LightGray.copy(alpha = 0.7f),
-                        lineHeight = 14.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    // Quick-Tap Preset Hex Color Chips
-                    Text("Popular High-Contrast Hex Swatches:", fontSize = 10.sp, color = Color.Gray, fontWeight = FontWeight.SemiBold)
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                    ) {
-                        OverlayThemeConfig.POPULAR_HEX_PRESETS.forEach { preset ->
-                            val isSelected = settings.overlayHexColor.equals(preset.hex, ignoreCase = true)
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = if (isSelected) preset.color.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.05f),
-                                border = BorderStroke(
-                                    width = if (isSelected) 1.5.dp else 0.5.dp,
-                                    color = if (isSelected) preset.color else Color.White.copy(alpha = 0.15f)
-                                ),
-                                modifier = Modifier.clickable {
-                                    viewModel.updateOverlayHexColor(preset.hex)
-                                    viewModel.updateOverlayColorPalette("Custom Hex")
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Default.Palette, contentDescription = null, tint = theme.primaryColor, modifier = Modifier.size(16.dp))
+                                Text("Active Lyrics Color (Hex)", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
+                                if (!isPremiumActive) {
+                                    ProLockBadge(primaryColor = theme.primaryColor)
                                 }
+                            }
+
+                            // Live preview color swatch pill
+                            val currentParsedColor = remember(settings.overlayHexColor) {
+                                OverlayThemeConfig.parseHexColor(settings.overlayHexColor)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = currentParsedColor.copy(alpha = 0.2f),
+                                border = BorderStroke(1.5.dp, currentParsedColor)
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Box(
                                         modifier = Modifier
-                                            .size(12.dp)
+                                            .size(10.dp)
                                             .clip(CircleShape)
-                                            .background(preset.color)
-                                            .border(1.dp, Color.White.copy(alpha = 0.4f), CircleShape)
+                                            .background(currentParsedColor)
                                     )
-                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Spacer(modifier = Modifier.width(5.dp))
                                     Text(
-                                        text = preset.name,
+                                        text = settings.overlayHexColor.uppercase(),
                                         fontSize = 10.sp,
-                                        fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium,
-                                        color = if (isSelected) preset.color else Color.White
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = currentParsedColor
                                     )
-                                    if (isSelected) {
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Icon(Icons.Default.Check, contentDescription = null, tint = preset.color, modifier = Modifier.size(11.dp))
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Customize the exact Hex color for active synchronized lyrics in ghost-lock mode or with the Custom Hex palette.",
+                            fontSize = 11.sp,
+                            color = Color.LightGray.copy(alpha = 0.72f),
+                            lineHeight = 14.sp
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Quick-Tap Preset Hex Color Chips
+                        Text("Popular High-Contrast Hex Swatches:", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.75f), fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                        ) {
+                            OverlayThemeConfig.POPULAR_HEX_PRESETS.forEach { preset ->
+                                val isSelected = settings.overlayHexColor.equals(preset.hex, ignoreCase = true)
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = if (isSelected) preset.color.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.05f),
+                                    border = BorderStroke(
+                                        width = if (isSelected) 1.5.dp else 0.5.dp,
+                                        color = if (isSelected) preset.color else Color.White.copy(alpha = 0.15f)
+                                    ),
+                                    modifier = Modifier
+                                        .heightIn(min = 38.dp)
+                                        .clickable {
+                                            if (!isPremiumActive) {
+                                                onRequireUnlock(PremiumCatalog.FEATURE_OVERLAY_PRO)
+                                            } else {
+                                                viewModel.updateOverlayHexColor(preset.hex)
+                                                viewModel.updateOverlayColorPalette("Custom Hex")
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(12.dp)
+                                                .clip(CircleShape)
+                                                .background(preset.color)
+                                                .border(1.dp, Color.White.copy(alpha = 0.4f), CircleShape)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = preset.name,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium,
+                                            color = if (isSelected) preset.color else Color.White
+                                        )
+                                        if (isSelected) {
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Icon(Icons.Default.Check, contentDescription = null, tint = preset.color, modifier = Modifier.size(12.dp))
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
 
-                    // Direct Hex Input Field with Live Reactive Apply
-                    var hexInputText by remember(settings.overlayHexColor) { mutableStateOf(settings.overlayHexColor) }
-                    val isHexValid = remember(hexInputText) {
-                        val clean = hexInputText.trim().removePrefix("#")
-                        (clean.length == 6 || clean.length == 8 || clean.length == 3) &&
-                        clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-                    }
+                        // Direct Hex Input Field with Live Reactive Apply
+                        var hexInputText by remember(settings.overlayHexColor) { mutableStateOf(settings.overlayHexColor) }
+                        val isHexValid = remember(hexInputText) {
+                            val clean = hexInputText.trim().removePrefix("#")
+                            (clean.length == 6 || clean.length == 8 || clean.length == 3) &&
+                            clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+                        }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = hexInputText,
-                            onValueChange = { newVal ->
-                                hexInputText = newVal
-                                val clean = newVal.trim().removePrefix("#")
-                                if ((clean.length == 6 || clean.length == 8) && clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
-                                    viewModel.updateOverlayHexColor("#$clean")
-                                }
-                            },
-                            modifier = Modifier.weight(1f).heightIn(min = 50.dp),
-                            placeholder = { Text("#00FF66", fontSize = 12.sp, color = Color.Gray) },
-                            singleLine = true,
-                            textStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White),
-                            leadingIcon = {
-                                Box(
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clip(CircleShape)
-                                        .background(OverlayThemeConfig.parseHexColor(hexInputText))
-                                        .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape)
-                                )
-                            },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = Color(0xFFFFD700),
-                                unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                                focusedContainerColor = Color.Black.copy(alpha = 0.3f),
-                                unfocusedContainerColor = Color.Black.copy(alpha = 0.3f)
-                            ),
-                            shape = RoundedCornerShape(10.dp)
-                        )
-
-                        Button(
-                            onClick = {
-                                val clean = hexInputText.trim().removePrefix("#")
-                                if (isHexValid) {
-                                    val formatted = "#$clean"
-                                    viewModel.updateOverlayHexColor(formatted)
-                                    viewModel.updateOverlayColorPalette("Custom Hex")
-                                    Toast.makeText(context, "Hex Color $formatted applied!", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, "Please enter a valid 6-digit hex code (e.g. #00FF66)", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFD700)),
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            modifier = Modifier.heightIn(min = 50.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("Apply", color = Color.Black, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, maxLines = 1, softWrap = false)
+                            OutlinedTextField(
+                                value = hexInputText,
+                                onValueChange = { newVal ->
+                                    hexInputText = newVal
+                                    if (isPremiumActive) {
+                                        val clean = newVal.trim().removePrefix("#")
+                                        if ((clean.length == 6 || clean.length == 8) && clean.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                                            viewModel.updateOverlayHexColor("#$clean")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f).heightIn(min = 50.dp),
+                                placeholder = { Text("#00FF66", fontSize = 12.sp, color = Color.Gray) },
+                                singleLine = true,
+                                textStyle = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White),
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .background(OverlayThemeConfig.parseHexColor(hexInputText))
+                                            .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape)
+                                    )
+                                },
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = theme.primaryColor,
+                                    unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
+                                    focusedContainerColor = Color.Black.copy(alpha = 0.3f),
+                                    unfocusedContainerColor = Color.Black.copy(alpha = 0.3f)
+                                ),
+                                shape = RoundedCornerShape(10.dp)
+                            )
+
+                            Button(
+                                onClick = {
+                                    if (!isPremiumActive) {
+                                        onRequireUnlock(PremiumCatalog.FEATURE_OVERLAY_PRO)
+                                    } else {
+                                        val clean = hexInputText.trim().removePrefix("#")
+                                        if (isHexValid) {
+                                            val formatted = "#$clean"
+                                            viewModel.updateOverlayHexColor(formatted)
+                                            viewModel.updateOverlayColorPalette("Custom Hex")
+                                            Toast.makeText(context, "Hex Color $formatted applied!", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            Toast.makeText(context, "Please enter a valid 6-digit hex code (e.g. #00FF66)", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = theme.primaryColor, contentColor = overlayPrimaryFg),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                                modifier = Modifier.heightIn(min = 50.dp)
+                            ) {
+                                Text("Apply", color = overlayPrimaryFg, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp, maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }
@@ -3654,13 +4386,13 @@ fun OverlayTab(
         Spacer(modifier = Modifier.height(20.dp))
 
         // =========================================================
-        // OVERLAY READABILITY & APPEARANCE CUSTOMIZATION SETTINGS
+        // 3. TYPOGRAPHY & COLOR PALETTES
         // =========================================================
         Text(
-            text = "OVERLAY READABILITY & APPEARANCE",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 2.sp,
+            text = "3. TYPOGRAPHY & LINE LAYOUT",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 1.5.sp,
             color = theme.primaryColor
         )
         Text(
@@ -3780,8 +4512,14 @@ fun OverlayTab(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
+                                .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.05f))
+                                .border(
+                                    1.dp,
+                                    if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.1f),
+                                    RoundedCornerShape(8.dp)
+                                )
                                 .clickable { viewModel.updateOverlayFontWeight(name) }
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
@@ -3804,9 +4542,11 @@ fun OverlayTab(
                                         "Black" -> "Black"
                                         else -> name
                                     },
-                                    fontSize = 8.sp,
+                                    fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isSelected) overlayPrimaryFg else Color.LightGray.copy(alpha = 0.8f)
+                                    color = if (isSelected) overlayPrimaryFg else Color.LightGray.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -3826,35 +4566,35 @@ fun OverlayTab(
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
-                    text = "3. LINE CONTROLS & DISPLAY STYLES",
-                    fontWeight = FontWeight.ExtraBold,
+                    text = "Line Controls & Display Styles",
+                    fontWeight = FontWeight.Bold,
                     color = Color.White,
                     fontSize = 13.5.sp
                 )
                 Text(
                     text = "Configure alignment, density, synchronized word tracking, and display styles.",
-                    fontSize = 10.5.sp,
-                    color = Color.LightGray.copy(alpha = 0.7f),
+                    fontSize = 11.sp,
+                    color = Color.LightGray.copy(alpha = 0.75f),
                     modifier = Modifier.padding(top = 2.dp, bottom = 10.dp)
                 )
 
                 // Alignment
-                Text("Horizontal Alignment", fontSize = 11.sp, color = Color.Gray, fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(4.dp))
+                Text("Horizontal Alignment", fontSize = 11.sp, color = Color.LightGray.copy(alpha = 0.78f), fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("Left", "Center", "Right").forEach { alignOpt ->
                         val isSelected = settings.floatingAlignment.equals(alignOpt, ignoreCase = true)
                         OutlinedButton(
                             onClick = { viewModel.setFloatingAlignment(alignOpt) },
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.03f)
                             ),
                             border = BorderStroke(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f)),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
                         ) {
-                            Text(alignOpt, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1, softWrap = false, fontFamily = FontFamily.SansSerif)
+                            Text(alignOpt, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, maxLines = 1, softWrap = false, fontFamily = FontFamily.SansSerif)
                         }
                     }
                 }
@@ -3862,8 +4602,8 @@ fun OverlayTab(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // Line density
-                Text("Line Density Mode", fontSize = 11.sp, color = Color.Gray, fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(4.dp))
+                Text("Line Density Mode", fontSize = 11.sp, color = Color.LightGray.copy(alpha = 0.78f), fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(
                         "MultiLine" to "Multi-Line Scrolling",
@@ -3872,15 +4612,15 @@ fun OverlayTab(
                         val isSelected = settings.floatingLineMode.equals(modeVal, ignoreCase = true)
                         OutlinedButton(
                             onClick = { viewModel.setFloatingLineMode(modeVal) },
-                            modifier = Modifier.weight(1f).heightIn(min = 42.dp),
-                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.03f)
                             ),
                             border = BorderStroke(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f)),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                         ) {
-                            Text(label, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, fontFamily = FontFamily.SansSerif)
+                            Text(label, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, fontFamily = FontFamily.SansSerif)
                         }
                     }
                 }
@@ -3888,143 +4628,59 @@ fun OverlayTab(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 // Display Styles
-                Text("Lyrics Display Style", fontSize = 11.sp, color = Color.Gray, fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(4.dp))
+                Text("Lyrics Display Style", fontSize = 11.sp, color = Color.LightGray.copy(alpha = 0.78f), fontWeight = FontWeight.SemiBold)
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("Spotlight" to "Spotlight", "Karaoke" to "Karaoke", "Typewriter" to "Typewriter", "Classic" to "Classic").forEach { (styleVal, label) ->
                         val isSelected = settings.lyricsDisplayStyle.equals(styleVal, ignoreCase = true)
                         OutlinedButton(
                             onClick = { viewModel.setLyricsDisplayStyle(styleVal) },
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.03f)
                             ),
                             border = BorderStroke(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f)),
-                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                         ) {
-                            Text(label, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 10.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, fontFamily = FontFamily.SansSerif)
+                            Text(label, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 10.5.sp, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis, fontFamily = FontFamily.SansSerif)
                         }
                     }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Overlay Layout Style (Single / Traditional / Scroll)
-                Text("Lyrics Layout Style", fontSize = 11.sp, color = Color.Gray, fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        "Horizontal Single" to "Single",
-                        "Vertical Traditional" to "Traditional",
-                        "Vertical Scroll" to "Scroll"
-                    ).forEach { (layoutOpt, label) ->
-                        val isSelected = settings.lyricsLayout == layoutOpt
-                        OutlinedButton(
-                            onClick = { viewModel.updateLyricsLayout(layoutOpt) },
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.03f)
-                            ),
-                            border = BorderStroke(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f)),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (isSelected) theme.primaryColor else Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.5.sp,
-                                maxLines = 1,
-                                softWrap = false,
-                                fontFamily = FontFamily.SansSerif
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Overlay Font Style Picker
-                Text("Overlay Font Style", fontSize = 11.sp, color = Color.Gray, fontWeight = FontWeight.SemiBold)
-                Spacer(modifier = Modifier.height(4.dp))
-                val overlayFontsList = remember { LyricsFontSpecs.AVAILABLE_FONTS + "Dyslexic Friendly" }
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // Active Global Typography & Layout Summary (managed in Aesthetics tab to avoid duplicate controls)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color.White.copy(alpha = 0.04f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    overlayFontsList.forEach { fName ->
-                        val isSelected = settings.selectedFont == fName
-                        val chipFont = LyricsFontSpecs.getFontFamily(fName)
-                        val shortName = when (fName) {
-                            "Outfit Geometric" -> "Outfit"
-                            "Cinzel Classical" -> "Cinzel"
-                            "Space Grotesk" -> "Space"
-                            "Grand Serif" -> "Serif"
-                            "Cyber Mono" -> "Mono"
-                            "Signature Cursive" -> "Script"
-                            "Default Sans" -> "Clean Sans"
-                            "Dyslexic Friendly" -> "Lexend"
-                            else -> fName
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.TextFields,
+                            contentDescription = null,
+                            tint = theme.primaryColor,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        val layoutShort = when (settings.lyricsLayout) {
+                            "Horizontal Single" -> "Single Line"
+                            "Vertical Traditional" -> "Left Aligned"
+                            else -> "Center List"
                         }
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 40.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isSelected) theme.primaryColor.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.04f))
-                                .border(
-                                    1.dp,
-                                    if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f),
-                                    RoundedCornerShape(8.dp)
-                                )
-                                .clickable { viewModel.updateFont(fName) }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text(
-                                    text = "Aa",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = chipFont,
-                                    color = if (isSelected) theme.primaryColor else Color.White
-                                )
-                                Text(
-                                    text = shortName,
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isSelected) theme.primaryColor else Color.LightGray,
-                                    fontFamily = FontFamily.SansSerif,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
+                        val capsLabel = if (settings.isAllCapsLyrics) " • ALL CAPS" else ""
+                        Text(
+                            text = "Global Font: ${settings.selectedFont} • $layoutShort$capsLabel (editable in Aesthetics tab)",
+                            fontSize = 10.sp,
+                            color = Color.LightGray.copy(alpha = 0.8f),
+                            lineHeight = 13.sp
+                        )
                     }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                // ALL CAPS Lyrics toggle
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.White.copy(alpha = 0.04f))
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("ALL CAPS Lyrics", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.sp)
-                        Text("Renders synchronized overlay lyrics in UPPERCASE across all views.", fontSize = 9.5.sp, color = Color.LightGray.copy(alpha = 0.65f))
-                    }
-                    Switch(
-                        checked = settings.isAllCapsLyrics,
-                        onCheckedChange = { viewModel.updateAllCapsLyrics(it) },
-                        colors = SwitchDefaults.colors(checkedThumbColor = theme.primaryColor),
-                        modifier = Modifier.testTag("overlay_all_caps_switch")
-                    )
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -4041,12 +4697,23 @@ fun OverlayTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("Word-by-Word Sync Tracking", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Word-by-Word Sync Tracking", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 12.sp)
+                            if (!isPremiumActive) {
+                                ProLockBadge(primaryColor = theme.primaryColor)
+                            }
+                        }
                         Text("Crisp zero-blur progressive word fills. Automatically falls back to line sync if word timing is missing.", fontSize = 9.5.sp, color = Color.LightGray.copy(alpha = 0.65f))
                     }
                     Switch(
-                        checked = isWordSync,
-                        onCheckedChange = { viewModel.setWordByWordSync(it) },
+                        checked = isWordSync && isPremiumActive,
+                        onCheckedChange = { checked ->
+                            if (checked && !isPremiumActive) {
+                                onRequireUnlock(PremiumCatalog.FEATURE_WORD_BY_WORD)
+                            } else {
+                                viewModel.setWordByWordSync(checked)
+                            }
+                        },
                         colors = SwitchDefaults.colors(checkedThumbColor = theme.primaryColor)
                     )
                 }
@@ -4084,11 +4751,18 @@ fun OverlayTab(
                         ) {
                             pair.forEach { pal ->
                                 val isSelected = settings.overlayColorPalette.equals(pal.id, ignoreCase = true)
+                                val isLockedPalette = !isPremiumActive && !PremiumCatalog.isOverlayPaletteFree(pal.id)
                                 val activeColorForPal = if (pal.id == "Dynamic Neon") theme.primaryColor else pal.activeColor
                                 Card(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clickable { viewModel.updateOverlayColorPalette(pal.id) },
+                                        .clickable {
+                                            if (isLockedPalette) {
+                                                onRequireUnlock(PremiumCatalog.FEATURE_OVERLAY_PRO)
+                                            } else {
+                                                viewModel.updateOverlayColorPalette(pal.id)
+                                            }
+                                        },
                                     colors = CardDefaults.cardColors(
                                         containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.04f)
                                     ),
@@ -4126,7 +4800,7 @@ fun OverlayTab(
 
                                         Spacer(modifier = Modifier.width(8.dp))
 
-                                        Column {
+                                        Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = pal.displayName,
                                                 fontWeight = FontWeight.Bold,
@@ -4135,11 +4809,24 @@ fun OverlayTab(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
-                                            Text(
-                                                text = if (pal.id == "Solar Yellow") "Best for Video" else if (pal.id == "Diamond White") "Clean Contrast" else if (pal.id == "Dynamic Neon") "Song Artwork" else "Neon Glow",
-                                                fontSize = 9.sp,
-                                                color = Color.LightGray.copy(alpha = 0.6f)
-                                            )
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                Text(
+                                                    text = if (pal.id == "Solar Yellow") "Best for Video" else if (pal.id == "Diamond White") "Clean Contrast" else if (pal.id == "Dynamic Neon") "Song Artwork" else "Neon Glow",
+                                                    fontSize = 9.sp,
+                                                    color = Color.LightGray.copy(alpha = 0.6f),
+                                                    modifier = Modifier.weight(1f, fill = false),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (isLockedPalette) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Lock,
+                                                        contentDescription = "Pro Palette",
+                                                        tint = theme.primaryColor,
+                                                        modifier = Modifier.size(10.dp)
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -4179,12 +4866,13 @@ fun OverlayTab(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
+                                .heightIn(min = 54.dp)
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(if (isSelected) theme.primaryColor.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.03f))
                                 .border(
                                     width = if (isSelected) 1.dp else 0.5.dp,
                                     color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f),
-                                    shape = RoundedCornerShape(8.dp)
+                                    shape = RoundedCornerShape(10.dp)
                                 )
                                 .clickable { viewModel.updateOverlayBackgroundStyle(styleName) }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -4284,16 +4972,16 @@ fun OverlayTab(
         var testBackground by remember { mutableStateOf("Dark Video") }
 
         Text(
-            text = "LIVE BACKGROUND READABILITY TESTER",
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 2.sp,
+            text = "4. LIVE BACKGROUND READABILITY TESTER",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.ExtraBold,
+            letterSpacing = 1.5.sp,
             color = theme.primaryColor
         )
         Text(
             text = "Switch background environments below to test and preview how your customized font size, weight, and palette look in real-world scenarios.",
             fontSize = 12.sp,
-            color = Color.White.copy(alpha = 0.55f)
+            color = Color.LightGray.copy(alpha = 0.65f)
         )
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -4307,18 +4995,18 @@ fun OverlayTab(
                 val isSelected = testBackground == bgOption
                 Button(
                     onClick = { testBackground = bgOption },
-                    modifier = Modifier.weight(1f).heightIn(min = 38.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.07f),
                         contentColor = if (isSelected) overlayPrimaryFg else Color.White
                     ),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(8.dp)
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                    shape = RoundedCornerShape(10.dp)
                 ) {
                     Text(
                         text = bgOption,
-                        fontSize = 9.5.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        fontSize = 10.5.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                         color = if (isSelected) overlayPrimaryFg else Color.White,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -4330,22 +5018,45 @@ fun OverlayTab(
         Spacer(modifier = Modifier.height(10.dp))
 
         // Sandbox Preview Frame
-        val (sandboxActiveColor, sandboxInactiveColor) = remember(settings.overlayColorPalette, theme.primaryColor) {
-            OverlayThemeConfig.resolvePaletteColors(settings.overlayColorPalette, theme.primaryColor)
+        val effectiveSandboxPalette = if (
+            isPremiumActive || PremiumCatalog.isOverlayPaletteFree(settings.overlayColorPalette)
+        ) {
+            settings.overlayColorPalette
+        } else {
+            "Diamond White"
+        }
+        val (sandboxActiveColor, sandboxInactiveColor) = remember(effectiveSandboxPalette, theme.primaryColor, settings.overlayHexColor) {
+            OverlayThemeConfig.resolvePaletteColors(effectiveSandboxPalette, theme.primaryColor, settings.overlayHexColor)
         }
         val sandboxFontWeight = remember(settings.overlayFontWeight) {
             OverlayThemeConfig.resolveFontWeight(settings.overlayFontWeight)
         }
         val sandboxShadow = if (settings.overlayShowShadow) OverlayThemeConfig.READABILITY_SHADOW else null
 
-        val currentLine = remember(lyricsList, progress, title) {
-            val index = lyricsList.indexOfLast { it.timeMs <= progress }
-            lyricsList.getOrNull(index)?.text ?: LyricsLineFallback(title)
+        val sandboxOffset by MediaStateHolder.lyricsOffset.collectAsState()
+        val sandboxUseNative by MediaStateHolder.useNativeScript.collectAsState()
+        val sandboxCorrectedProgress = progress + sandboxOffset
+        val sandboxActiveIdx = remember(lyricsList, sandboxCorrectedProgress) {
+            lyricsList.indexOfLast { it.timeMs <= sandboxCorrectedProgress }
+        }
+        val currentLine = remember(lyricsList, sandboxActiveIdx, title, sandboxUseNative, settings.isAllCapsLyrics) {
+            val lineObj = lyricsList.getOrNull(sandboxActiveIdx)
+            val raw = when {
+                lineObj == null -> LyricsLineFallback(title)
+                !sandboxUseNative && lineObj.romanization.isNotBlank() -> lineObj.romanization
+                else -> lineObj.text
+            }
+            if (settings.isAllCapsLyrics) raw.uppercase(Locale.getDefault()) else raw
         }
 
-        val previousLine = remember(lyricsList, progress) {
-            val index = lyricsList.indexOfLast { it.timeMs <= progress }
-            lyricsList.getOrNull(index - 1)?.text ?: "♪ Preparing synchronized lyric..."
+        val previousLine = remember(lyricsList, sandboxActiveIdx, sandboxUseNative, settings.isAllCapsLyrics) {
+            val lineObj = lyricsList.getOrNull(sandboxActiveIdx - 1)
+            val raw = when {
+                lineObj == null -> "♪ Preparing synchronized lyric..."
+                !sandboxUseNative && lineObj.romanization.isNotBlank() -> lineObj.romanization
+                else -> lineObj.text
+            }
+            if (settings.isAllCapsLyrics) raw.uppercase(Locale.getDefault()) else raw
         }
 
         Box(
@@ -4464,6 +5175,7 @@ fun OverlayTab(
                         text = previousLine,
                         fontSize = (settings.overlayFontSize - 3).coerceAtLeast(9f).sp,
                         fontWeight = if (sandboxFontWeight == FontWeight.Black) FontWeight.SemiBold else FontWeight.Normal,
+                        fontFamily = fontFamily,
                         color = sandboxInactiveColor,
                         textAlign = TextAlign.Center,
                         maxLines = 1,
@@ -4517,6 +5229,9 @@ fun AodTab(
     viewModel: LyricsViewModel,
     theme: VisualThemePreset,
     settings: UserSettingsEntity,
+    customFontFamily: FontFamily = FontFamily.SansSerif,
+    isPremiumActive: Boolean = false,
+    onRequireUnlock: (String) -> Unit = {},
     onLaunchAod: () -> Unit
 ) {
     val context = LocalContext.current
@@ -4528,6 +5243,16 @@ fun AodTab(
     val deviceCapability by viewModel.deviceAodCapability.collectAsState()
     val isBatterySaverActive by viewModel.isBatterySaverActive.collectAsState()
     val ambientLux by viewModel.ambientLux.collectAsState()
+    val isDeviceStationary by viewModel.isDeviceStationary.collectAsState()
+    val hasMotionSensor by viewModel.hasMotionSensor.collectAsState()
+    val isOledPowerSaverPreviewActive = com.example.service.SystemAodSyncManager.isOledPowerSaverEngaged(
+        oledPowerSaverEnabled = settings.aodOledPowerSaver,
+        isStationary = isDeviceStationary
+    )
+    val previewBrightnessMultiplier = com.example.service.SystemAodSyncManager.resolveAodLyricsBrightnessMultiplier(
+        oledPowerSaverEnabled = settings.aodOledPowerSaver,
+        isStationary = isDeviceStationary
+    )
     val resolvedBrightness = remember(settings.aodBrightnessMode, settings.aodManualBrightness, ambientLux, deviceCapability) {
         com.example.service.SystemAodSyncManager.resolveAodBrightness(context, settings)
     }
@@ -4571,16 +5296,25 @@ fun AodTab(
     val isPlaying by com.example.service.MediaStateHolder.isPlaying.collectAsState()
     val sourceApp by com.example.service.MediaStateHolder.sourceAppName.collectAsState()
     val aodPreviewAuraColors by com.example.service.MediaStateHolder.auraColors.collectAsState()
+    val aodPreviewOffset by com.example.service.MediaStateHolder.lyricsOffset.collectAsState()
+    val aodUseNativeScript by com.example.service.MediaStateHolder.useNativeScript.collectAsState()
+    val aodCorrectedProgress = aodLiveProgress + aodPreviewOffset
 
-    val activeIdx = remember(aodLiveLyrics, aodLiveProgress) {
-        val idx = aodLiveLyrics.indexOfLast { it.timeMs <= aodLiveProgress }
+    val activeIdx = remember(aodLiveLyrics, aodCorrectedProgress) {
+        val idx = aodLiveLyrics.indexOfLast { it.timeMs <= aodCorrectedProgress }
         if (idx >= 0) idx else 0
     }
-    val prevLinePreview = aodLiveLyrics.getOrNull(activeIdx - 1)?.text ?: ""
+    val prevLineObj = aodLiveLyrics.getOrNull(activeIdx - 1)
+    val prevLinePreview = remember(prevLineObj, aodUseNativeScript) {
+        if (prevLineObj == null) ""
+        else if (!aodUseNativeScript && prevLineObj.romanization.isNotBlank()) prevLineObj.romanization
+        else prevLineObj.text
+    }
     val activeLineObj = aodLiveLyrics.getOrNull(activeIdx)
-    val activeLinePreview = remember(aodLiveLyrics, activeIdx, aodLiveTitle) {
-        if (aodLiveLyrics.isNotEmpty() && activeIdx in aodLiveLyrics.indices) {
-            aodLiveLyrics[activeIdx].text
+    val activeLinePreview = remember(aodLiveLyrics, activeIdx, aodLiveTitle, aodLiveArtist, aodUseNativeScript) {
+        val line = aodLiveLyrics.getOrNull(activeIdx)
+        if (line != null) {
+            if (!aodUseNativeScript && line.romanization.isNotBlank()) line.romanization else line.text
         } else if (aodLiveTitle.isNotEmpty()) {
             "♪ $aodLiveTitle — $aodLiveArtist"
         } else {
@@ -4589,7 +5323,12 @@ fun AodTab(
     }
     val activeTranslationPreview = activeLineObj?.translation.orEmpty()
     val activeMeaningPreview = activeLineObj?.meaning.orEmpty()
-    val nextLinePreview = aodLiveLyrics.getOrNull(activeIdx + 1)?.text ?: ""
+    val nextLineObj = aodLiveLyrics.getOrNull(activeIdx + 1)
+    val nextLinePreview = remember(nextLineObj, aodUseNativeScript) {
+        if (nextLineObj == null) ""
+        else if (!aodUseNativeScript && nextLineObj.romanization.isNotBlank()) nextLineObj.romanization
+        else nextLineObj.text
+    }
     val progressFrac = if (aodLiveDuration > 0) (aodLiveProgress.toFloat() / aodLiveDuration).coerceIn(0f, 1f) else 0.35f
 
     Column(
@@ -4703,16 +5442,45 @@ fun AodTab(
                 .clickable { onLaunchAod() },
             contentAlignment = Alignment.Center
         ) {
-            com.example.ui.components.AmbientBackgroundEffect(
-                effectName = settings.aodBackgroundEffect,
-                primaryColor = theme.primaryColor,
-                secondaryColor = theme.secondaryColor,
-                isAodMode = true,
-                modifier = Modifier.fillMaxSize(),
-                isPlaying = isPlaying,
-                auraColors = aodPreviewAuraColors
+            val gatedAodBg = if (isPremiumActive || PremiumCatalog.isAodEffectFree(settings.aodBackgroundEffect)) {
+                settings.aodBackgroundEffect
+            } else {
+                "Sync with In-App"
+            }
+            val gatedInAppSaver = if (isPremiumActive || PremiumCatalog.isVisualizerFree(settings.screenSaver)) {
+                settings.screenSaver
+            } else {
+                "Neon Audio Waveform"
+            }
+            val effectivePreviewEffect = com.example.ui.components.resolveEffectiveAodEffect(
+                aodEffectsEnabled = settings.aodEffectsEnabled,
+                aodBackgroundEffect = gatedAodBg,
+                inAppEffect = gatedInAppSaver
             )
+            val allowPreviewAnimations = com.example.service.SystemAodSyncManager.shouldRenderAodComplexAnimations(
+                aodEffectsEnabled = settings.aodEffectsEnabled,
+                oledPowerSaverEnabled = settings.aodOledPowerSaver,
+                isStationary = isDeviceStationary
+            )
+            val effectivePreviewAuraColors = if (settings.isDynamicTheme) aodPreviewAuraColors else emptyList()
+            if (effectivePreviewEffect != "None" && allowPreviewAnimations) {
+                AmbientBackgroundEffect(
+                    effectName = effectivePreviewEffect,
+                    primaryColor = theme.primaryColor,
+                    secondaryColor = theme.secondaryColor,
+                    isAodMode = true,
+                    modifier = Modifier.matchParentSize(),
+                    isPlaying = isPlaying,
+                    auraColors = effectivePreviewAuraColors,
+                    activeLineIndex = activeIdx
+                )
+            }
 
+            val gatedAodStyle = if (isPremiumActive || PremiumCatalog.isAodClockFree(settings.aodStyle)) {
+                settings.aodStyle
+            } else {
+                "Pixel Minimal"
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,
@@ -4725,7 +5493,7 @@ fun AodTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                         Box(
                             modifier = Modifier
                                 .size(6.dp)
@@ -4733,25 +5501,40 @@ fun AodTab(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "OLED PIXEL-SHIFT • ${settings.aodStyle.uppercase()}",
+                            text = "OLED • ${gatedAodStyle.uppercase()}",
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White.copy(alpha = 0.5f),
-                            letterSpacing = 1.sp
+                            color = Color.White.copy(alpha = 0.55f),
+                            letterSpacing = 1.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Text(
-                        text = previewDate.ifEmpty { "WED, OCT 7" },
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = theme.primaryColor.copy(alpha = 0.75f),
-                        letterSpacing = 1.sp
-                    )
+                    Surface(
+                        color = theme.primaryColor.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(0.8.dp, theme.primaryColor.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = when {
+                                isOledPowerSaverPreviewActive -> "OLED SAVER 30%"
+                                effectivePreviewEffect != "None" && allowPreviewAnimations -> effectivePreviewEffect.uppercase()
+                                else -> "PURE OLED"
+                            },
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = theme.primaryColor,
+                            letterSpacing = 0.8.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
                 }
 
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     AodClockDisplay(
-                        aodStyle = settings.aodStyle,
+                        aodStyle = gatedAodStyle,
                         theme = theme,
                         hour24 = previewHour24,
                         minute = previewMinute,
@@ -4762,8 +5545,9 @@ fun AodTab(
                         formattedDate = previewDate,
                         progressFraction = progressFrac,
                         isPlaying = isPlaying,
-                        auraColors = aodPreviewAuraColors,
-                        isCompactPreview = true
+                        auraColors = effectivePreviewAuraColors,
+                        isCompactPreview = true,
+                        isPowerSaverActive = isOledPowerSaverPreviewActive
                     )
                     Spacer(modifier = Modifier.height(8.dp))
 
@@ -4773,6 +5557,9 @@ fun AodTab(
                         else -> TextAlign.Center
                     }
                     val isPreviewMono = settings.aodLyricsLineMode.equals("MonoLine", ignoreCase = true)
+                    val dimPreviewColor: (Color) -> Color = { color ->
+                        com.example.service.SystemAodSyncManager.scaleOledTextBrightness(color, previewBrightnessMultiplier)
+                    }
                     Crossfade(
                         targetState = activeLinePreview,
                         animationSpec = tween(400, easing = FastOutSlowInEasing),
@@ -4787,11 +5574,13 @@ fun AodTab(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             val isCaps = settings.isAllCapsLyrics
+                            val previewFontWeight = OverlayThemeConfig.resolveFontWeight(settings.lyricsFontWeight)
                             if (!isPreviewMono && prevLinePreview.isNotBlank()) {
                                 Text(
                                     text = if (isCaps) prevLinePreview.uppercase(java.util.Locale.getDefault()) else prevLinePreview,
                                     fontSize = 11.sp,
-                                    color = Color.White.copy(alpha = 0.28f),
+                                    fontFamily = customFontFamily,
+                                    color = dimPreviewColor(Color.White.copy(alpha = 0.28f)),
                                     textAlign = previewAlign,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -4801,8 +5590,9 @@ fun AodTab(
                             Text(
                                 text = if (isCaps) lineText.uppercase(java.util.Locale.getDefault()) else lineText,
                                 fontSize = (if (isPreviewMono) 17f else 15f).sp,
-                                color = theme.primaryColor,
-                                fontWeight = FontWeight.ExtraBold,
+                                color = dimPreviewColor(theme.primaryColor),
+                                fontWeight = previewFontWeight,
+                                fontFamily = customFontFamily,
                                 textAlign = previewAlign,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
@@ -4814,7 +5604,8 @@ fun AodTab(
                                     text = formattedTrans,
                                     fontSize = 11.sp,
                                     fontStyle = FontStyle.Italic,
-                                    color = theme.secondaryColor.copy(alpha = 0.85f),
+                                    fontFamily = customFontFamily,
+                                    color = dimPreviewColor(theme.secondaryColor.copy(alpha = 0.85f)),
                                     textAlign = previewAlign,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -4826,7 +5617,8 @@ fun AodTab(
                                 Text(
                                     text = formattedMeaning,
                                     fontSize = 10.5.sp,
-                                    color = theme.primaryColor.copy(alpha = 0.8f),
+                                    fontFamily = customFontFamily,
+                                    color = dimPreviewColor(theme.primaryColor.copy(alpha = 0.8f)),
                                     textAlign = previewAlign,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -4837,7 +5629,8 @@ fun AodTab(
                                 Text(
                                     text = if (isCaps) nextLinePreview.uppercase(java.util.Locale.getDefault()) else nextLinePreview,
                                     fontSize = 11.sp,
-                                    color = Color.White.copy(alpha = 0.38f),
+                                    fontFamily = customFontFamily,
+                                    color = dimPreviewColor(Color.White.copy(alpha = 0.38f)),
                                     textAlign = previewAlign,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
@@ -4857,7 +5650,10 @@ fun AodTab(
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                             val aodArtBitmap by com.example.service.MediaStateHolder.albumArtBitmap.collectAsState()
                             val aodArtUrl by com.example.service.MediaStateHolder.albumArtUrl.collectAsState()
-                            val safeAodArtBmp = aodArtBitmap.toSafeImageBitmap()
+                            val safeAodArtBmp = remember(aodArtBitmap) { aodArtBitmap.toSafeImageBitmap() }
+                            var aodPreviewArtFailed by remember(aodArtUrl) { mutableStateOf(false) }
+                            val hasValidAodHttpUrl = aodArtUrl.startsWith("http://", ignoreCase = true) ||
+                                aodArtUrl.startsWith("https://", ignoreCase = true)
                             if (safeAodArtBmp != null) {
                                 androidx.compose.foundation.Image(
                                     bitmap = safeAodArtBmp,
@@ -4865,12 +5661,16 @@ fun AodTab(
                                     modifier = Modifier.size(16.dp).clip(RoundedCornerShape(4.dp)),
                                     contentScale = ContentScale.Crop
                                 )
-                            } else if (aodArtUrl.isNotEmpty()) {
+                            } else if (hasValidAodHttpUrl && !aodPreviewArtFailed) {
                                 AsyncImage(
                                     model = aodArtUrl,
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp).clip(RoundedCornerShape(4.dp)),
-                                    contentScale = ContentScale.Crop
+                                    contentScale = ContentScale.Crop,
+                                    onError = {
+                                        aodPreviewArtFailed = true
+                                        com.example.service.MediaStateHolder.refreshTrackCoverArtIfFailed(aodArtUrl)
+                                    }
                                 )
                             } else {
                                 Icon(
@@ -4958,30 +5758,30 @@ fun AodTab(
                 modifier = Modifier.weight(1f).padding(end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.LockClock, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.LockClock, contentDescription = null, tint = theme.primaryColor, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = "2. LOCKSCREEN & SCREENSAVER ENGINE",
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 1.2.sp,
-                    color = Color(0xFFFFD700),
+                    color = theme.primaryColor,
                     fontFamily = FontFamily.SansSerif,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             Surface(
-                color = Color(0xFFFFD700).copy(alpha = 0.18f),
+                color = theme.primaryColor.copy(alpha = 0.16f),
                 shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, Color(0xFFFFD700).copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, theme.primaryColor.copy(alpha = 0.45f)),
                 modifier = Modifier.wrapContentWidth()
             ) {
                 Text(
                     text = "SYSTEM SYNC",
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Black,
-                    color = Color(0xFFFFD700),
+                    color = theme.primaryColor,
                     fontFamily = FontFamily.SansSerif,
                     maxLines = 1,
                     softWrap = false,
@@ -5061,10 +5861,10 @@ fun AodTab(
                         colors = ButtonDefaults.buttonColors(containerColor = theme.primaryColor.copy(alpha = 0.18f)),
                         border = BorderStroke(1.dp, theme.primaryColor.copy(alpha = 0.5f)),
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.heightIn(min = 38.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        Text("Configure", color = theme.primaryColor, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, softWrap = false)
+                        Text("Configure", color = theme.primaryColor, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, softWrap = false)
                     }
                 }
 
@@ -5290,7 +6090,7 @@ fun AodTab(
                             val isSelected = settings.aodBrightnessMode.equals(modeKey, ignoreCase = true)
                             OutlinedButton(
                                 onClick = { viewModel.updateAodBrightnessMode(modeKey) },
-                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(
                                     containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.2f) else Color.White.copy(alpha = 0.03f)
@@ -5300,7 +6100,7 @@ fun AodTab(
                             ) {
                                 Text(
                                     text = modeLabel,
-                                    fontSize = 10.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Normal,
                                     color = if (isSelected) theme.primaryColor else Color.White,
                                     maxLines = 1,
@@ -5395,17 +6195,17 @@ fun AodTab(
                                         viewModel.updateAodManualBrightness(presetVal)
                                         viewModel.updateAodBrightnessMode("Manual")
                                     },
-                                    modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(10.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(
                                         containerColor = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.04f)
                                     ),
                                     border = BorderStroke(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.1f)),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                                 ) {
                                     Text(
                                         text = presetLabel,
-                                        fontSize = 10.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.SemiBold,
                                         color = if (isSelected) aodPrimaryFg else Color.White,
                                         fontFamily = FontFamily.SansSerif,
@@ -5453,7 +6253,71 @@ fun AodTab(
 
                 HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
 
-                // 2. Policy: Obey Android Battery Saver
+                // 2. Policy: OLED Power Saver (30% text brightness + disable animations when stationary)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Default.Bedtime,
+                                    contentDescription = null,
+                                    tint = if (isOledPowerSaverPreviewActive) Color(0xFF4CAF50) else theme.primaryColor,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("OLED Power Saver (Stationary)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Reduces AOD lyrics text brightness to 30% and disables complex background animations whenever the device is stationary.",
+                                color = Color.LightGray.copy(alpha = 0.65f),
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.sp
+                            )
+                        }
+                        Switch(
+                            checked = settings.aodOledPowerSaver,
+                            onCheckedChange = { viewModel.updateAodOledPowerSaver(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = theme.primaryColor),
+                            modifier = Modifier.testTag("aod_oled_power_saver_switch")
+                        )
+                    }
+                    if (settings.aodOledPowerSaver) {
+                        val badgeColor = when {
+                            isDeviceStationary -> Color(0xFF4CAF50)
+                            hasMotionSensor -> theme.primaryColor
+                            else -> Color(0xFFFFB300)
+                        }
+                        val statusText = when {
+                            isDeviceStationary -> "STATIONARY • LYRICS AT 30% + ANIMATIONS PAUSED"
+                            hasMotionSensor -> "IN MOTION • FULL AOD BRIGHTNESS & EFFECTS"
+                            else -> "ARMED • WAITING FOR MOTION SENSOR"
+                        }
+                        Surface(
+                            color = badgeColor.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(0.8.dp, badgeColor.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = statusText,
+                                color = badgeColor,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.6.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
+
+                // 3. Policy: Obey Android Battery Saver
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -5568,24 +6432,68 @@ fun AodTab(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             styles.forEach { style ->
                 val isSelected = settings.aodStyle == style
+                val isLockedClock = !isPremiumActive && !PremiumCatalog.isAodClockFree(style)
+                val styleTag = when (style) {
+                    "Pixel Minimal" -> "Minimal"
+                    "Glowing Ring" -> "Ring"
+                    "Typographic Stack" -> "Editorial"
+                    "Cyber Deck" -> "HUD"
+                    "Celestial Orbit" -> "Orbital"
+                    "Neon Horizon" -> "Beam"
+                    "Analog Time" -> "Analog"
+                    else -> "Synth"
+                }
+                val handleClockSelect = {
+                    if (isLockedClock) {
+                        onRequireUnlock(PremiumCatalog.FEATURE_AOD_PRO_CLOCKS)
+                    } else {
+                        viewModel.updateAodStyle(style)
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
-                        .border(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.06f), RoundedCornerShape(14.dp))
+                        .border(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
                         .background(if (isSelected) theme.primaryColor.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.03f))
-                        .clickable { viewModel.updateAodStyle(style) }
-                        .padding(14.dp),
+                        .clickable { handleClockSelect() }
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    RadioButton(
-                        selected = isSelected,
-                        onClick = { viewModel.updateAodStyle(style) },
-                        colors = RadioButtonDefaults.colors(selectedColor = theme.primaryColor)
+                    AodClockMiniBadge(
+                        styleName = style,
+                        primaryColor = theme.primaryColor,
+                        secondaryColor = theme.secondaryColor,
+                        isSelected = isSelected
                     )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(style, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(style, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Surface(
+                                color = if (isSelected) theme.primaryColor.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.07f),
+                                shape = RoundedCornerShape(50)
+                            ) {
+                                Text(
+                                    text = styleTag,
+                                    color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.65f),
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                            if (isLockedClock) {
+                                ProLockBadge(primaryColor = theme.primaryColor)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = when (style) {
                                 "Pixel Minimal" -> "Ultra-clean oversized OLED clock, date & battery pill, and multi-line glowing lyrics"
@@ -5597,11 +6505,16 @@ fun AodTab(
                                 "Analog Time" -> "Precision minimal watch face with sweeping hands and album-tinted lyrics below"
                                 else -> "Synthwave horizon glow with thin cybernetic typography and animated equalizer"
                             },
-                            color = Color.LightGray.copy(alpha = 0.6f),
+                            color = Color.LightGray.copy(alpha = 0.65f),
                             fontSize = 11.sp,
                             lineHeight = 14.sp
                         )
                     }
+                    RadioButton(
+                        selected = isSelected,
+                        onClick = { handleClockSelect() },
+                        colors = RadioButtonDefaults.colors(selectedColor = theme.primaryColor)
+                    )
                 }
             }
         }
@@ -5612,7 +6525,7 @@ fun AodTab(
         // BASIC AOD ENGINE: LYRICS ALIGNMENT & LAYOUT
         // ==========================================
         Text("AOD LYRICS TEXT ALIGNMENT", fontWeight = FontWeight.ExtraBold, color = Color.White, fontSize = 12.sp, letterSpacing = 1.sp)
-        Text("Customize the horizontal text alignment of synchronized lyrics in Always-On Display.", fontSize = 11.sp, color = Color.Gray)
+        Text("Customize the horizontal text alignment of synchronized lyrics in Always-On Display.", fontSize = 11.5.sp, color = Color.LightGray.copy(alpha = 0.72f))
         Spacer(modifier = Modifier.height(10.dp))
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -5620,7 +6533,7 @@ fun AodTab(
                 val isSelected = settings.aodLyricsAlignment.equals(alignOpt, ignoreCase = true)
                 OutlinedButton(
                     onClick = { viewModel.setAodLyricsAlignment(alignOpt) },
-                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.03f)
@@ -5637,7 +6550,7 @@ fun AodTab(
 
         // AOD Lyrics Line Layout (Mono-Line vs Multi-Line)
         Text("AOD LYRICS LINE LAYOUT", fontWeight = FontWeight.ExtraBold, color = Color.White, fontSize = 12.sp, letterSpacing = 1.sp)
-        Text("Choose between a single focused active line for maximum OLED battery savings or rich multi-line context.", fontSize = 11.sp, color = Color.Gray)
+        Text("Choose between a single focused active line for maximum OLED battery savings or rich multi-line context.", fontSize = 11.5.sp, color = Color.LightGray.copy(alpha = 0.72f))
         Spacer(modifier = Modifier.height(10.dp))
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -5648,7 +6561,7 @@ fun AodTab(
                 val isSelected = settings.aodLyricsLineMode.equals(modeVal, ignoreCase = true)
                 OutlinedButton(
                     onClick = { viewModel.setAodLyricsLineMode(modeVal) },
-                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 46.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.03f)
@@ -5664,7 +6577,7 @@ fun AodTab(
         Spacer(modifier = Modifier.height(26.dp))
 
         // ==========================================
-        // AMBIENT PARTICLES & BURN-IN PROTECTION
+        // AOD VISUAL EFFECTS & BURN-IN ENGINE
         // ==========================================
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -5675,30 +6588,30 @@ fun AodTab(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.weight(1f).padding(end = 8.dp)
             ) {
-                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFFFFD700), modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = theme.primaryColor, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "AMBIENT PARTICLES & BURN-IN ENGINE",
+                    text = "AOD VISUAL EFFECTS & BURN-IN ENGINE",
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 1.2.sp,
-                    color = Color(0xFFFFD700),
+                    color = theme.primaryColor,
                     fontFamily = FontFamily.SansSerif,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             Surface(
-                color = Color(0xFFFFD700).copy(alpha = 0.18f),
+                color = theme.primaryColor.copy(alpha = 0.16f),
                 shape = RoundedCornerShape(50),
-                border = BorderStroke(1.dp, Color(0xFFFFD700).copy(alpha = 0.6f)),
+                border = BorderStroke(1.dp, theme.primaryColor.copy(alpha = 0.45f)),
                 modifier = Modifier.wrapContentWidth()
             ) {
                 Text(
                     text = "HARDWARE SAFE",
                     fontSize = 8.5.sp,
                     fontWeight = FontWeight.Black,
-                    color = Color(0xFFFFD700),
+                    color = theme.primaryColor,
                     fontFamily = FontFamily.SansSerif,
                     maxLines = 1,
                     softWrap = false,
@@ -5708,34 +6621,162 @@ fun AodTab(
         }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "Subtle, slow-moving ambient particles on pitch-black background with zero battery drain, paired with periodic pixel shift protection.",
+            text = "Run any waveform, aurora, or atmospheric particle effect directly on Always-On Display with AMOLED-safe dimming and periodic pixel shifting.",
             fontSize = 11.sp,
             color = Color.White.copy(alpha = 0.6f),
             lineHeight = 15.sp
         )
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        // Background visualizer preset selector chips (Compose Canvas with state-based animation controllers)
-        val aodPresets = listOf(
-            listOf("Comets" to "Comets", "Bubbles" to "Bubbles", "Showers" to "Showers", "Pulse" to "Pulse"),
-            listOf("Wave" to "Wave", "Particles" to "Particles", "Embers" to "Embers", "None" to "OLED Black")
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            aodPresets.forEach { rowList ->
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    rowList.forEach { (effectVal, label) ->
-                        val isSelected = settings.aodBackgroundEffect.equals(effectVal, ignoreCase = true)
-                        OutlinedButton(
-                            onClick = { viewModel.setAodBackgroundEffect(effectVal) },
-                            modifier = Modifier.weight(1f).heightIn(min = 40.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.03f)
-                            ),
-                            border = BorderStroke(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.10f)),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
-                        ) {
-                            Text(label, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // Master AOD Effects Toggle
+        Surface(
+            color = Color.White.copy(alpha = 0.04f),
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, if (settings.aodEffectsEnabled) theme.primaryColor.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.1f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { viewModel.updateAodEffectsEnabled(!settings.aodEffectsEnabled) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                    Text(
+                        text = "Show Visual Effects on AOD",
+                        color = Color.White,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (settings.aodEffectsEnabled) "Dimmed AMOLED-safe animations active on AOD" else "Pure OLED black power-saving mode",
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 10.5.sp
+                    )
+                }
+                Switch(
+                    checked = settings.aodEffectsEnabled,
+                    onCheckedChange = { viewModel.updateAodEffectsEnabled(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = theme.primaryColor,
+                        checkedTrackColor = theme.primaryColor.copy(alpha = 0.35f)
+                    ),
+                    modifier = Modifier.testTag("aod_effects_enabled_switch")
+                )
+            }
+        }
+
+        if (settings.aodEffectsEnabled) {
+            Spacer(modifier = Modifier.height(10.dp))
+            // Mode Sync Row: Sync with In-App Effect or Pure OLED Black
+            val syncAndBlack = listOf(
+                "Sync with In-App" to "Sync with In-App",
+                "None" to "OLED Black (Off)"
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                syncAndBlack.forEach { (effectVal, label) ->
+                    val isSelected = settings.aodBackgroundEffect.equals(effectVal, ignoreCase = true)
+                    OutlinedButton(
+                        onClick = { viewModel.setAodBackgroundEffect(effectVal) },
+                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = if (isSelected) theme.primaryColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.04f)
+                        ),
+                        border = BorderStroke(1.dp, if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.12f)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    ) {
+                        Text(label, color = if (isSelected) theme.primaryColor else Color.White, fontWeight = FontWeight.Bold, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            // Unified Full Effect Library (2-Column Graphical Cards with Mini Canvas Badges)
+            val aodUnifiedPresets = listOf(
+                Triple("Neon Audio Waveform", "Waveform", "Beat Ribbon"),
+                Triple("Radial Equalizer Pulse", "Radial Rays", "360° Pulse"),
+                Triple("Symmetric Studio Bars", "Studio Bars", "Audio Bars"),
+                Triple("Liquid Audio Plasma", "Liquid Silk", "Fluid Aura"),
+                Triple("Cyber Warp Grid", "Warp Grid", "3D Horizon"),
+                Triple("Purple Aurora Waves", "Aurora Borealis", "Northern Silk"),
+                Triple("Retro Starfield", "Starfield", "Warp Stars"),
+                Triple("Cyberpunk Matrix Rain", "Matrix", "Code Rain"),
+                Triple("Bokeh Particle Drift", "Lens Bokeh", "Optical Orbs"),
+                Triple("Cosmic Space-Dust Particles", "Space Dust", "Nebula Dust"),
+                Triple("Pulse", "Velvet Aura", "Ambient Glow"),
+                Triple("Comets", "Comets", "Celestial Trails"),
+                Triple("Bubbles", "Bubbles", "Prism Orbs"),
+                Triple("Showers", "Showers", "Starlight"),
+                Triple("Particles", "Constellation", "Linked Stars"),
+                Triple("Embers", "Embers", "Rising Sparks")
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                aodUnifiedPresets.chunked(2).forEach { rowList ->
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rowList.forEach { (effectVal, label, subLabel) ->
+                            val isSelected = settings.aodBackgroundEffect.equals(effectVal, ignoreCase = true)
+                            val isLockedAodEffect = !isPremiumActive && !PremiumCatalog.isAodEffectFree(effectVal)
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 56.dp)
+                                    .clip(RoundedCornerShape(13.dp))
+                                    .background(if (isSelected) theme.primaryColor.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.03f))
+                                    .border(
+                                        width = if (isSelected) 1.5.dp else 1.dp,
+                                        color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.10f),
+                                        shape = RoundedCornerShape(13.dp)
+                                    )
+                                    .clickable {
+                                        if (isLockedAodEffect) {
+                                            onRequireUnlock(PremiumCatalog.FEATURE_LUXURY_VISUALIZERS)
+                                        } else {
+                                            viewModel.setAodBackgroundEffect(effectVal)
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                EffectMiniCanvasBadge(
+                                    effectKey = effectVal,
+                                    primaryColor = theme.primaryColor,
+                                    secondaryColor = theme.secondaryColor,
+                                    isSelected = isSelected
+                                )
+                                Spacer(modifier = Modifier.width(9.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = label,
+                                        color = if (isSelected) Color.White else Color.White.copy(alpha = 0.92f),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Text(
+                                            text = subLabel,
+                                            color = if (isSelected) theme.primaryColor else Color.White.copy(alpha = 0.45f),
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (isLockedAodEffect) {
+                                            Icon(
+                                                imageVector = Icons.Default.Lock,
+                                                contentDescription = "Pro AOD Effect",
+                                                tint = theme.primaryColor,
+                                                modifier = Modifier.size(10.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5877,7 +6918,7 @@ fun AodTab(
                     }
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Periodically displaces the clock, date, progress bar, and active lyric positions by 2–4 pixels every 60 seconds to guarantee zero AMOLED pixel burn-in.",
+                        text = "Periodically displaces the clock, date, progress bar, and active lyric positions by 2–4 pixels every 20 seconds to prevent AMOLED pixel burn-in.",
                         fontSize = 10.sp,
                         color = Color.LightGray.copy(alpha = 0.7f),
                         lineHeight = 13.sp
@@ -5899,6 +6940,12 @@ fun SettingsTab(
     settings: UserSettingsEntity,
     isPremiumActive: Boolean,
     premiumTimeLeft: Long,
+    authUser: AuthUserInfo? = null,
+    entitlementState: AccountEntitlementState = AccountEntitlementState.SignedOut,
+    isCloudPremium: Boolean = false,
+    testPremiumOverride: Boolean = false,
+    isAuthBusy: Boolean = false,
+    authError: String? = null,
     hasNotificationAccess: Boolean = true,
     hasOverlayPermission: Boolean = true,
     hasMicPermission: Boolean = true,
@@ -5908,6 +6955,7 @@ fun SettingsTab(
     onRequireUnlock: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val hostActivity = remember(context) { context.findActivity() }
     val offsetState by com.example.service.MediaStateHolder.lyricsOffset.collectAsState()
 
     val isNotificationAccessGranted = hasNotificationAccess
@@ -5918,11 +6966,50 @@ fun SettingsTab(
     val isAsianEndpointsEnabled by viewModel.isPublicAsianEndpointsEnabled.collectAsStateWithLifecycle()
     val isCommunityResolversEnabled by viewModel.isCommunityResolversEnabled.collectAsStateWithLifecycle()
     var showPrivacyPolicyDialog by remember { mutableStateOf(false) }
+    var showClearCacheConfirm by remember { mutableStateOf(false) }
 
     if (showPrivacyPolicyDialog) {
         com.example.ui.components.PrivacyPolicyDialog(
             theme = theme,
             onDismiss = { showPrivacyPolicyDialog = false }
+        )
+    }
+
+    if (showClearCacheConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearCacheConfirm = false },
+            containerColor = Color(0xFF101824),
+            titleContentColor = Color.White,
+            textContentColor = Color.LightGray,
+            title = { Text("Clear Cached Lyrics?", fontWeight = FontWeight.Bold, fontSize = 17.sp) },
+            text = {
+                Text(
+                    "This removes cached lyrics history from your device. Your saved Offline Favorites will remain intact.",
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.clearCachedHistory()
+                        showClearCacheConfirm = false
+                        Toast.makeText(context, "Cached lyrics database cleared successfully!", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF5252), contentColor = Color.White),
+                    modifier = Modifier.heightIn(min = 44.dp)
+                ) {
+                    Text("Clear Cache", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showClearCacheConfirm = false },
+                    modifier = Modifier.heightIn(min = 44.dp)
+                ) {
+                    Text("Cancel", color = Color.LightGray)
+                }
+            }
         )
     }
 
@@ -5944,6 +7031,48 @@ fun SettingsTab(
             fontSize = 12.5.sp,
             color = Color.White.copy(alpha = 0.6f),
             lineHeight = 16.sp
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        // 0. ACCOUNT & PREMIUM ENTITLEMENT CARD
+        Text("ACCOUNT & PREMIUM ACCESS", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp, letterSpacing = 1.sp)
+        Text(
+            if (com.example.BuildConfig.DEBUG) {
+                "Sign in with Google, Microsoft, or Facebook to verify your cloud Premium status, or enable QA Test Mode."
+            } else {
+                "Sign in with Google, Microsoft, or Facebook to sync and verify your AuraLyrics Pro status."
+            },
+            fontSize = 11.5.sp,
+            color = Color.LightGray.copy(alpha = 0.72f)
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
+        AccountEntitlementCard(
+            theme = theme,
+            authUser = authUser,
+            entitlementState = entitlementState,
+            isPremiumActive = isPremiumActive,
+            isCloudPremium = isCloudPremium,
+            testPremiumOverride = testPremiumOverride,
+            isAuthBusy = isAuthBusy,
+            authError = authError,
+            onGoogleSignIn = {
+                hostActivity?.let { viewModel.signInWithGoogle(it) }
+                    ?: Toast.makeText(context, "Unable to open Google Sign-In.", Toast.LENGTH_SHORT).show()
+            },
+            onMicrosoftSignIn = {
+                hostActivity?.let { viewModel.signInWithMicrosoft(it) }
+                    ?: Toast.makeText(context, "Unable to open Microsoft Sign-In.", Toast.LENGTH_SHORT).show()
+            },
+            onFacebookSignIn = {
+                hostActivity?.let { viewModel.signInWithFacebook(it) }
+                    ?: Toast.makeText(context, "Unable to open Facebook Sign-In.", Toast.LENGTH_SHORT).show()
+            },
+            onRefreshEntitlement = { viewModel.refreshCloudEntitlement() },
+            onSignOut = { viewModel.signOutAccount() },
+            onToggleTestPremium = { viewModel.setTestPremiumOverride(it) },
+            onDismissError = { viewModel.clearAuthError() }
         )
 
         Spacer(modifier = Modifier.height(20.dp))
@@ -6006,9 +7135,9 @@ fun SettingsTab(
                         }
                         Text(
                             text = "Reads live track titles and playback progress from your active media player notifications.",
-                            fontSize = 11.sp,
-                            color = Color.Gray,
-                            lineHeight = 14.sp
+                            fontSize = 11.5.sp,
+                            color = Color.LightGray.copy(alpha = 0.75f),
+                            lineHeight = 15.sp
                         )
                     }
                 }
@@ -6018,7 +7147,7 @@ fun SettingsTab(
                     Button(
                         onClick = { onRequestNotificationDirectly() },
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFFB300), contentColor = Color.Black),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         shape = RoundedCornerShape(10.dp)
                     ) {
@@ -6079,9 +7208,9 @@ fun SettingsTab(
                         }
                         Text(
                             text = "Required for the floating lyrics window that stays visible while using other apps.",
-                            fontSize = 11.sp,
-                            color = Color.Gray,
-                            lineHeight = 14.sp
+                            fontSize = 11.5.sp,
+                            color = Color.LightGray.copy(alpha = 0.75f),
+                            lineHeight = 15.sp
                         )
                     }
                 }
@@ -6091,7 +7220,7 @@ fun SettingsTab(
                     Button(
                         onClick = { onRequestOverlayDirectly() },
                         colors = ButtonDefaults.buttonColors(containerColor = theme.primaryColor, contentColor = settingsPrimaryFg),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         shape = RoundedCornerShape(10.dp)
                     ) {
@@ -6152,9 +7281,9 @@ fun SettingsTab(
                         }
                         Text(
                             text = "Detects songs playing nearby or through speakers using real-time spectral fingerprinting.",
-                            fontSize = 11.sp,
-                            color = Color.Gray,
-                            lineHeight = 14.sp
+                            fontSize = 11.5.sp,
+                            color = Color.LightGray.copy(alpha = 0.75f),
+                            lineHeight = 15.sp
                         )
                     }
                 }
@@ -6164,7 +7293,7 @@ fun SettingsTab(
                     Button(
                         onClick = { onRequestMicDirectly() },
                         colors = ButtonDefaults.buttonColors(containerColor = theme.secondaryColor, contentColor = settingsSecondaryFg),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         shape = RoundedCornerShape(10.dp)
                     ) {
@@ -6180,7 +7309,7 @@ fun SettingsTab(
 
         // 2. AUDIO SYNC LATENCY TUNING
         Text("AUDIO SYNC CALIBRATION", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp, letterSpacing = 1.sp)
-        Text("Calibrate synchronization delay to perfectly match your Bluetooth headphones or speaker latency.", fontSize = 11.sp, color = Color.Gray)
+        Text("Calibrate synchronization delay to perfectly match your Bluetooth headphones or speaker latency.", fontSize = 11.5.sp, color = Color.LightGray.copy(alpha = 0.75f))
         Spacer(modifier = Modifier.height(8.dp))
 
         Card(
@@ -6207,54 +7336,38 @@ fun SettingsTab(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Button(
-                        onClick = { com.example.service.MediaStateHolder.adjustLyricsOffset(-500L) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
-                    ) {
-                        Text("-0.5s", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
-                    }
-
-                    Button(
-                        onClick = { com.example.service.MediaStateHolder.adjustLyricsOffset(-100L) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
-                    ) {
-                        Text("-0.1s", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
+                    listOf(-500L to "-0.5s", -100L to "-0.1s").forEach { (delta, lbl) ->
+                        Button(
+                            onClick = { com.example.service.MediaStateHolder.adjustLyricsOffset(delta) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                        ) {
+                            Text(lbl, color = Color.White, fontSize = 11.5.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
+                        }
                     }
 
                     Button(
                         onClick = { com.example.service.MediaStateHolder.resetLyricsOffset() },
                         colors = ButtonDefaults.buttonColors(containerColor = theme.primaryColor.copy(alpha = 0.2f)),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                     ) {
-                        Text("Reset", color = theme.primaryColor, fontWeight = FontWeight.Bold, fontSize = 11.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
+                        Text("Reset", color = theme.primaryColor, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
                     }
 
-                    Button(
-                        onClick = { com.example.service.MediaStateHolder.adjustLyricsOffset(100L) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
-                    ) {
-                        Text("+0.1s", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
-                    }
-
-                    Button(
-                        onClick = { com.example.service.MediaStateHolder.adjustLyricsOffset(500L) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 42.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
-                    ) {
-                        Text("+0.5s", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
+                    listOf(100L to "+0.1s", 500L to "+0.5s").forEach { (delta, lbl) ->
+                        Button(
+                            onClick = { com.example.service.MediaStateHolder.adjustLyricsOffset(delta) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                        ) {
+                            Text(lbl, color = Color.White, fontSize = 11.5.sp, fontFamily = FontFamily.SansSerif, maxLines = 1, softWrap = false)
+                        }
                     }
                 }
             }
@@ -6264,7 +7377,7 @@ fun SettingsTab(
 
         // 3. TACTILE & DISPLAY ENHANCEMENTS (Global System Behavior)
         Text("DISPLAY & TACTILE ENHANCEMENTS", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp, letterSpacing = 1.sp)
-        Text("Configure screen wake behavior, line haptics, and global text casing. Visit Aesthetics, Overlay, and AOD tabs for visual customization.", fontSize = 11.sp, color = Color.Gray)
+        Text("Configure screen wake behavior and line transition haptics. Visit Aesthetics, Overlay, and AOD tabs for visual and typography customization.", fontSize = 11.5.sp, color = Color.LightGray.copy(alpha = 0.75f))
         Spacer(modifier = Modifier.height(8.dp))
 
         Card(
@@ -6285,9 +7398,9 @@ fun SettingsTab(
                         Text("Keep Screen Awake on Lyrics Page", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
                         Text(
                             "Prevents the screen from dimming while viewing lyrics. Automatically bypassed if AOD auto-launch is enabled.",
-                            fontSize = 11.sp,
-                            color = Color.Gray,
-                            lineHeight = 14.sp
+                            fontSize = 11.5.sp,
+                            color = Color.LightGray.copy(alpha = 0.75f),
+                            lineHeight = 15.sp
                         )
                     }
 
@@ -6309,38 +7422,25 @@ fun SettingsTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("Haptic Line Transition Engine", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
-                        Text("Provides a subtle, gentle physical vibration pulse whenever the synchronized lyric line advances.", fontSize = 11.sp, color = Color.Gray, lineHeight = 14.sp)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Haptic Line Transition Engine", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
+                            if (!isPremiumActive) {
+                                ProLockBadge(primaryColor = theme.primaryColor)
+                            }
+                        }
+                        Text("Provides a subtle, gentle physical vibration pulse whenever the synchronized lyric line advances.", fontSize = 11.5.sp, color = Color.LightGray.copy(alpha = 0.75f), lineHeight = 15.sp)
                     }
 
                     Switch(
-                        checked = settings.isHapticEngineEnabled,
-                        onCheckedChange = { viewModel.toggleHapticEngine(it) },
+                        checked = settings.isHapticEngineEnabled && isPremiumActive,
+                        onCheckedChange = { checked ->
+                            if (checked && !isPremiumActive) {
+                                onRequireUnlock(PremiumCatalog.FEATURE_HAPTIC_ENGINE)
+                            } else {
+                                viewModel.toggleHapticEngine(checked)
+                            }
+                        },
                         colors = SwitchDefaults.colors(checkedThumbColor = theme.primaryColor)
-                    )
-                }
-
-                HorizontalDivider(color = Color.White.copy(alpha = 0.05f), modifier = Modifier.padding(horizontal = 16.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("ALL CAPS Lyrics Display", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
-                        Text("Renders synchronized lyrics in UPPERCASE across stage, floating overlay, and AOD.", fontSize = 11.sp, color = Color.Gray, lineHeight = 14.sp)
-                    }
-                    Switch(
-                        checked = settings.isAllCapsLyrics,
-                        onCheckedChange = { viewModel.updateAllCapsLyrics(it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = theme.primaryColor,
-                            checkedTrackColor = theme.primaryColor.copy(alpha = 0.35f)
-                        ),
-                        modifier = Modifier.testTag("all_caps_switch_settings")
                     )
                 }
             }
@@ -6352,8 +7452,8 @@ fun SettingsTab(
         Text("LYRICS CATALOG PREFERENCES", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp, letterSpacing = 1.sp)
         Text(
             "Customize optional lyrics catalog matching preferences on your device.",
-            fontSize = 11.sp,
-            color = Color.Gray
+            fontSize = 11.5.sp,
+            color = Color.LightGray.copy(alpha = 0.75f)
         )
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -6372,8 +7472,8 @@ fun SettingsTab(
                         Text("Multilingual & Romanized Lyrics", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
                         Text(
                             text = "Enables romanized phonetics and multi-language lyric support across international tracks.",
-                            fontSize = 11.sp,
-                            color = Color.LightGray.copy(alpha = 0.7f)
+                            fontSize = 11.5.sp,
+                            color = Color.LightGray.copy(alpha = 0.75f)
                         )
                     }
 
@@ -6397,8 +7497,8 @@ fun SettingsTab(
                         Text("Extended Lyrics Catalog", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
                         Text(
                             text = "Expands matching coverage for rare, remix, and independent songs.",
-                            fontSize = 11.sp,
-                            color = Color.LightGray.copy(alpha = 0.7f)
+                            fontSize = 11.5.sp,
+                            color = Color.LightGray.copy(alpha = 0.75f)
                         )
                     }
 
@@ -6441,15 +7541,12 @@ fun SettingsTab(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Button(
-                    onClick = {
-                        viewModel.clearCachedHistory()
-                        Toast.makeText(context, "Cached lyrics database cleared successfully!", Toast.LENGTH_SHORT).show()
-                    },
+                    onClick = { showClearCacheConfirm = true },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF5252).copy(alpha = 0.15f)),
                     border = BorderStroke(1.dp, Color(0xFFFF5252).copy(alpha = 0.5f)),
                     shape = RoundedCornerShape(10.dp),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp).testTag("clear_cache_btn")
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("clear_cache_btn")
                 ) {
                     Icon(Icons.Default.Delete, contentDescription = null, tint = Color(0xFFFF5252), modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -6464,8 +7561,8 @@ fun SettingsTab(
         Text("DATA PRIVACY & PERMISSION DISCLOSURES", fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp, letterSpacing = 1.sp)
         Text(
             "Review our data minimization guarantees, compliance disclosures, and permission justifications.",
-            fontSize = 11.sp,
-            color = Color.Gray
+            fontSize = 11.5.sp,
+            color = Color.LightGray.copy(alpha = 0.75f)
         )
         Spacer(modifier = Modifier.height(8.dp))
 
@@ -6497,16 +7594,16 @@ fun SettingsTab(
 
                 Text(
                     text = "• Notification Access is used strictly on-device to read media session playback titles from active music players. Personal messages and private notifications are never read.\n• Display Over Other Apps is used solely for the floating lyrics bubble.\n• Only the currently playing song title, artist name, and duration are used to synchronize lyrics.",
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     color = Color.LightGray.copy(alpha = 0.85f),
-                    lineHeight = 15.sp
+                    lineHeight = 15.5.sp
                 )
 
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Button(
                     onClick = { showPrivacyPolicyDialog = true },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp).testTag("view_privacy_policy_btn"),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("view_privacy_policy_btn"),
                     colors = ButtonDefaults.buttonColors(containerColor = theme.primaryColor, contentColor = settingsPrimaryFg),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                     shape = RoundedCornerShape(10.dp)
@@ -6528,11 +7625,11 @@ fun SettingsTab(
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("AuraLyrics v1.0.0", color = Color.White.copy(alpha = 0.8f), fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                Spacer(modifier = Modifier.height(2.dp))
-                Text("Live Lyrics Sync • Floating Overlay • OLED AOD", color = Color.Gray, fontSize = 10.sp)
+                Text("AuraLyrics v1.0.0", color = Color.White.copy(alpha = 0.85f), fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                 Spacer(modifier = Modifier.height(4.dp))
-                Text("Privacy & Legal Inquiries: hdb4249@gmail.com", color = Color.Gray.copy(alpha = 0.7f), fontSize = 9.5.sp)
+                Text("Live Lyrics Sync • Floating Overlay • OLED AOD", color = Color.LightGray.copy(alpha = 0.65f), fontSize = 11.5.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Privacy & Legal Inquiries: hdb4249@gmail.com", color = Color.LightGray.copy(alpha = 0.6f), fontSize = 11.sp)
             }
         }
     }
@@ -6560,30 +7657,61 @@ fun FullscreenSaverScreen(
     onTogglePlay: () -> Unit,
     isHapticEnabled: Boolean = false,
     displayStyle: String = "Simple",
-    isAllCaps: Boolean = false
+    isAllCaps: Boolean = false,
+    panelBackgroundEffect: String = "Pulse",
+    isDynamicTheme: Boolean = false
 ) {
+    val saverOffset by MediaStateHolder.lyricsOffset.collectAsState()
+    val liveAuraColors by MediaStateHolder.auraColors.collectAsState()
+    val effectiveSaverAuraColors = if (isDynamicTheme) liveAuraColors else emptyList()
+    val saverActiveIdx = remember(lyricsList, progress, saverOffset) {
+        if (lyricsList.isEmpty()) -1
+        else {
+            val idx = lyricsList.indexOfLast { it.timeMs <= progress + saverOffset }
+            if (idx == -1) 0 else idx.coerceIn(0, lyricsList.lastIndex)
+        }
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(theme.backgroundColor)
     ) {
-        // Render saver visual
-        CanvasScreensaver(
-            saverType = saverType,
-            theme = theme,
-            isDimmedAod = false,
-            modifier = Modifier.fillMaxSize(),
-            isPlaying = isPlaying
-        )
+        // Render saver visual + ambient background particle layer
+        if (saverType != "None") {
+            CanvasScreensaver(
+                saverType = saverType,
+                theme = theme,
+                isDimmedAod = false,
+                modifier = Modifier.fillMaxSize(),
+                isPlaying = isPlaying,
+                auraColors = effectiveSaverAuraColors,
+                activeLineIndex = saverActiveIdx
+            )
+        }
+        if (panelBackgroundEffect != "None" &&
+            (saverType == "None" || !panelBackgroundEffect.equals("Pulse", ignoreCase = true))
+        ) {
+            com.example.ui.components.AmbientBackgroundEffect(
+                effectName = panelBackgroundEffect,
+                primaryColor = theme.primaryColor,
+                secondaryColor = theme.secondaryColor,
+                isAodMode = false,
+                modifier = Modifier.fillMaxSize(),
+                isPlaying = isPlaying,
+                auraColors = effectiveSaverAuraColors,
+                activeLineIndex = saverActiveIdx
+            )
+        }
 
         // Close full screen
         IconButton(
             onClick = onClose,
             modifier = Modifier
-                .padding(24.dp)
-                .size(44.dp)
+                .statusBarsPadding()
+                .padding(20.dp)
+                .size(48.dp)
                 .align(Alignment.TopEnd)
-                .background(Color.Black.copy(alpha = 0.5f), CircleShape)
+                .background(Color.Black.copy(alpha = 0.55f), CircleShape)
         ) {
             Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
         }
@@ -6592,7 +7720,9 @@ fun FullscreenSaverScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(32.dp),
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(24.dp),
             verticalArrangement = Arrangement.SpaceBetween,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
@@ -6644,24 +7774,27 @@ fun FullscreenSaverScreen(
             // Simple media command HUD bar at bottom
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Color.Black.copy(alpha = 0.6f))
-                    .padding(horizontal = 24.dp, vertical = 12.dp),
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(Color.Black.copy(alpha = 0.65f))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onTogglePlay) {
+                IconButton(
+                    onClick = onTogglePlay,
+                    modifier = Modifier.size(48.dp)
+                ) {
                     Icon(
                         imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                         contentDescription = if (isPlaying) "Pause" else "Play",
                         tint = theme.primaryColor,
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier.size(26.dp)
                     )
                 }
-                Spacer(modifier = Modifier.width(16.dp))
+                Spacer(modifier = Modifier.width(12.dp))
                 Text(
                     text = "${formatTime(progress)} / ${formatTime(duration)}",
                     color = Color.White,
-                    fontSize = 12.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -6685,15 +7818,39 @@ fun FullscreenAodScreen(
     displayStyle: String = "Spotlight",
     alignment: String = "Center",
     lineMode: String = "MonoLine",
-    backgroundEffect: String = "Bubbles",
+    backgroundEffect: String = "Sync with In-App",
+    aodEffectsEnabled: Boolean = true,
+    oledPowerSaverEnabled: Boolean = false,
+    screenSaver: String = "Neon Audio Waveform",
     brightnessFloat: Float = 0.15f,
     brightnessMode: String = "System Sync",
     isAllCaps: Boolean = false,
     showTranslationInAod: Boolean = true,
-    showMeaningInAod: Boolean = false
+    showMeaningInAod: Boolean = false,
+    isDynamicTheme: Boolean = false
 ) {
     val context = LocalContext.current
+    DisposableEffect(context) {
+        com.example.service.SystemAodSyncManager.acquireAodSensors(context)
+        onDispose {
+            com.example.service.SystemAodSyncManager.releaseAodSensors()
+        }
+    }
     val isBatterySaverOn by com.example.service.SystemAodSyncManager.batterySaverActiveFlow.collectAsState()
+    val isDeviceStationary by com.example.service.SystemAodSyncManager.isDeviceStationaryFlow.collectAsState()
+    val isOledPowerSaverActive = com.example.service.SystemAodSyncManager.isOledPowerSaverEngaged(
+        oledPowerSaverEnabled = oledPowerSaverEnabled,
+        isStationary = isDeviceStationary
+    )
+    val lyricsBrightnessMultiplier = com.example.service.SystemAodSyncManager.resolveAodLyricsBrightnessMultiplier(
+        oledPowerSaverEnabled = oledPowerSaverEnabled,
+        isStationary = isDeviceStationary
+    )
+    val allowComplexAnimations = com.example.service.SystemAodSyncManager.shouldRenderAodComplexAnimations(
+        aodEffectsEnabled = aodEffectsEnabled,
+        oledPowerSaverEnabled = oledPowerSaverEnabled,
+        isStationary = isDeviceStationary
+    )
     var clockHour24 by remember { mutableStateOf(12) }
     var clockMinute by remember { mutableStateOf(0) }
     var clockSecond by remember { mutableStateOf(0) }
@@ -6717,6 +7874,15 @@ fun FullscreenAodScreen(
     val albumBitmap by com.example.service.MediaStateHolder.albumArtBitmap.collectAsState()
     val albumUrl by com.example.service.MediaStateHolder.albumArtUrl.collectAsState()
     val auraColors by com.example.service.MediaStateHolder.auraColors.collectAsState()
+    val effectiveAodAuraColors = if (isDynamicTheme) auraColors else emptyList()
+    val aodLyricsOffset by com.example.service.MediaStateHolder.lyricsOffset.collectAsState()
+    val aodActiveLineIndex = remember(lyricsList, progress, aodLyricsOffset) {
+        if (lyricsList.isEmpty()) -1
+        else {
+            val idx = lyricsList.indexOfLast { it.timeMs <= progress + aodLyricsOffset }
+            if (idx == -1) 0 else idx.coerceIn(0, lyricsList.lastIndex)
+        }
+    }
 
     LaunchedEffect(context) {
         val is24Hour = try {
@@ -6756,39 +7922,67 @@ fun FullscreenAodScreen(
     val isLandscape = configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     val progressFrac = if (duration > 0) (progress.toFloat() / duration).coerceIn(0f, 1f) else 0f
 
-    val infiniteTransition = rememberInfiniteTransition(label = "aod_ambient_pulse")
-    val wavePhase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2f * Math.PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(2600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "aod_wave_phase"
-    )
+    val wavePhase = if (isOledPowerSaverActive) {
+        0f
+    } else {
+        val infiniteTransition = rememberInfiniteTransition(label = "aod_ambient_pulse")
+        val animatedWavePhase by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2f * Math.PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(2600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "aod_wave_phase"
+        )
+        animatedWavePhase
+    }
+
+    var showAodTapControls by remember { mutableStateOf(false) }
+    LaunchedEffect(showAodTapControls) {
+        if (showAodTapControls) {
+            delay(3800)
+            showAodTapControls = false
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable { onClose() }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onDoubleTap = { onClose() },
+                    onTap = { showAodTapControls = !showAodTapControls }
+                )
+            }
     ) {
-        // Pure OLED Black with subtle, sparse ambient background particles (Bubbles / Embers / Aurora)
-        com.example.ui.components.AmbientBackgroundEffect(
-            effectName = backgroundEffect,
-            primaryColor = theme.primaryColor,
-            secondaryColor = theme.secondaryColor,
-            isAodMode = true,
-            modifier = Modifier.fillMaxSize(),
-            isPlaying = isPlaying,
-            auraColors = auraColors,
-            pixelShiftOffset = pixelShiftOffset
+        // Pure OLED Black with unified dimmed AMOLED-safe effect + periodic burn-in pixel shift
+        val resolvedAodEffect = com.example.ui.components.resolveEffectiveAodEffect(
+            aodEffectsEnabled = aodEffectsEnabled,
+            aodBackgroundEffect = backgroundEffect,
+            inAppEffect = screenSaver
         )
+        if (resolvedAodEffect != "None" && allowComplexAnimations) {
+            com.example.ui.components.AmbientBackgroundEffect(
+                effectName = resolvedAodEffect,
+                primaryColor = theme.primaryColor,
+                secondaryColor = theme.secondaryColor,
+                isAodMode = true,
+                modifier = Modifier.fillMaxSize(),
+                isPlaying = isPlaying,
+                auraColors = effectiveAodAuraColors,
+                activeLineIndex = aodActiveLineIndex,
+                pixelShiftOffset = pixelShiftOffset
+            )
+        }
 
         if (isLandscape) {
             Row(
                 modifier = Modifier
                     .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
                     .offset { pixelShiftOffset }
                     .padding(horizontal = 32.dp, vertical = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(28.dp),
@@ -6832,7 +8026,12 @@ fun FullscreenAodScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("•", fontSize = 10.sp, color = Color.DarkGray)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(currentDate, fontSize = 9.5.sp, color = theme.secondaryColor.copy(alpha = 0.85f), fontWeight = FontWeight.Medium)
+                        Text(
+                            text = if (isOledPowerSaverActive) "OLED SAVER 30%" else currentDate,
+                            fontSize = 9.5.sp,
+                            color = if (isOledPowerSaverActive) Color(0xFF4CAF50).copy(alpha = 0.75f) else theme.secondaryColor.copy(alpha = 0.85f),
+                            fontWeight = FontWeight.Medium
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
@@ -6849,9 +8048,10 @@ fun FullscreenAodScreen(
                         formattedDate = currentDate,
                         progressFraction = progressFrac,
                         isPlaying = isPlaying,
-                        auraColors = auraColors,
+                        auraColors = effectiveAodAuraColors,
                         isCompactPreview = false,
-                        isLandscape = true
+                        isLandscape = true,
+                        isPowerSaverActive = isOledPowerSaverActive
                     )
 
                     Spacer(modifier = Modifier.height(14.dp))
@@ -6917,7 +8117,9 @@ fun FullscreenAodScreen(
                             lineMode = lineMode,
                             isAllCaps = isAllCaps,
                             showTranslationInAod = showTranslationInAod,
-                            showMeaningInAod = showMeaningInAod
+                            showMeaningInAod = showMeaningInAod,
+                            brightnessMultiplier = lyricsBrightnessMultiplier,
+                            isOledPowerSaverActive = isOledPowerSaverActive
                         )
                     }
 
@@ -6971,8 +8173,10 @@ fun FullscreenAodScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
                     .offset { pixelShiftOffset }
-                    .padding(horizontal = 24.dp, vertical = 28.dp),
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -7019,10 +8223,10 @@ fun FullscreenAodScreen(
                         Icon(Icons.Default.BrightnessMedium, contentDescription = null, tint = theme.secondaryColor, modifier = Modifier.size(10.dp))
                         Spacer(modifier = Modifier.width(2.dp))
                         Text(
-                            text = "${(brightnessFloat * 100).roundToInt()}%",
+                            text = if (isOledPowerSaverActive) "SAVER 30%" else "${(brightnessFloat * 100).roundToInt()}%",
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
-                            color = theme.secondaryColor
+                            color = if (isOledPowerSaverActive) Color(0xFF4CAF50).copy(alpha = 0.8f) else theme.secondaryColor
                         )
                     }
 
@@ -7040,9 +8244,10 @@ fun FullscreenAodScreen(
                         formattedDate = currentDate,
                         progressFraction = progressFrac,
                         isPlaying = isPlaying,
-                        auraColors = auraColors,
+                        auraColors = effectiveAodAuraColors,
                         isCompactPreview = false,
-                        isLandscape = false
+                        isLandscape = false,
+                        isPowerSaverActive = isOledPowerSaverActive
                     )
                 }
 
@@ -7066,7 +8271,9 @@ fun FullscreenAodScreen(
                         lineMode = lineMode,
                         isAllCaps = isAllCaps,
                         showTranslationInAod = showTranslationInAod,
-                        showMeaningInAod = showMeaningInAod
+                        showMeaningInAod = showMeaningInAod,
+                        brightnessMultiplier = lyricsBrightnessMultiplier,
+                        isOledPowerSaverActive = isOledPowerSaverActive
                     )
                 }
 
@@ -7075,7 +8282,7 @@ fun FullscreenAodScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    if (isPlaying) {
+                    if (isPlaying && !isOledPowerSaverActive) {
                         // Animated 15-bar Ambient Equalizer tinted with Album Cover Palette
                         androidx.compose.foundation.Canvas(
                             modifier = Modifier
@@ -7121,7 +8328,10 @@ fun FullscreenAodScreen(
                                     modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    val safeAlbumBmp = albumBitmap.toSafeImageBitmap()
+                                    val safeAlbumBmp = remember(albumBitmap) { albumBitmap.toSafeImageBitmap() }
+                                    var fullAodArtFailed by remember(albumUrl) { mutableStateOf(false) }
+                                    val hasValidFullAodHttpUrl = albumUrl.startsWith("http://", ignoreCase = true) ||
+                                        albumUrl.startsWith("https://", ignoreCase = true)
                                     if (safeAlbumBmp != null) {
                                         androidx.compose.foundation.Image(
                                             bitmap = safeAlbumBmp,
@@ -7131,9 +8341,15 @@ fun FullscreenAodScreen(
                                                 .clip(RoundedCornerShape(6.dp)),
                                             contentScale = ContentScale.Crop
                                         )
-                                    } else if (albumUrl.isNotEmpty()) {
+                                    } else if (hasValidFullAodHttpUrl && !fullAodArtFailed) {
+                                        val aodCoverReq = remember(albumUrl) {
+                                            coil.request.ImageRequest.Builder(context)
+                                                .data(albumUrl)
+                                                .allowHardware(false)
+                                                .build()
+                                        }
                                         AsyncImage(
-                                            model = albumUrl,
+                                            model = aodCoverReq,
                                             contentDescription = "Album Art",
                                             modifier = Modifier
                                                 .size(36.dp)
@@ -7144,6 +8360,10 @@ fun FullscreenAodScreen(
                                                 if (drawable is android.graphics.drawable.BitmapDrawable) {
                                                     com.example.service.MediaStateHolder.processAlbumArtBitmap(drawable.bitmap)
                                                 }
+                                            },
+                                            onError = {
+                                                fullAodArtFailed = true
+                                                com.example.service.MediaStateHolder.refreshTrackCoverArtIfFailed(albumUrl)
                                             }
                                         )
                                     } else {
@@ -7248,19 +8468,68 @@ fun FullscreenAodScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    AnimatedVisibility(
+                        visible = showAodTapControls,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .padding(bottom = 8.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Color.Black)
+                                .border(1.dp, theme.primaryColor.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = { MediaStateHolder.triggerPreviousTrack() },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(Icons.Default.SkipPrevious, contentDescription = "Previous Track", tint = Color.White)
+                            }
+                            IconButton(
+                                onClick = { MediaStateHolder.triggerPlayPause() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(theme.primaryColor.copy(alpha = 0.22f))
+                            ) {
+                                Icon(
+                                    imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (isPlaying) "Pause" else "Play",
+                                    tint = theme.primaryColor
+                                )
+                            }
+                            IconButton(
+                                onClick = { MediaStateHolder.triggerNextTrack() },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(Icons.Default.SkipNext, contentDescription = "Next Track", tint = Color.White)
+                            }
+                            IconButton(
+                                onClick = onClose,
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(Icons.Default.LockOpen, contentDescription = "Exit AOD", tint = theme.secondaryColor)
+                            }
+                        }
+                    }
 
                     TextButton(
                         onClick = onClose,
                         colors = ButtonDefaults.textButtonColors(contentColor = theme.secondaryColor.copy(alpha = 0.85f)),
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                        modifier = Modifier.heightIn(min = 44.dp)
+                        modifier = Modifier.heightIn(min = 48.dp)
                     ) {
-                        Icon(Icons.Default.LockOpen, contentDescription = "Exit AOD", modifier = Modifier.size(14.dp))
+                        Icon(Icons.Default.LockOpen, contentDescription = "Exit AOD", modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "DOUBLE-TAP SCREEN OR TAP HERE TO EXIT AOD",
-                            fontSize = 9.5.sp,
+                            text = if (showAodTapControls) "TAP LOCK-OPEN OR DOUBLE-TAP TO EXIT AOD" else "TAP FOR CONTROLS • DOUBLE-TAP TO EXIT AOD",
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.sp,
                             textAlign = TextAlign.Center
@@ -7285,10 +8554,15 @@ fun AodActiveLyricsBlock(
     lineMode: String = "MonoLine",
     isAllCaps: Boolean = false,
     showTranslationInAod: Boolean = true,
-    showMeaningInAod: Boolean = false
+    showMeaningInAod: Boolean = false,
+    brightnessMultiplier: Float = 1.0f,
+    isOledPowerSaverActive: Boolean = false
 ) {
     val offset by com.example.service.MediaStateHolder.lyricsOffset.collectAsState()
     val adjustedProgress = progress + offset
+    val dimOledColor: (Color) -> Color = { color ->
+        com.example.service.SystemAodSyncManager.scaleOledTextBrightness(color, brightnessMultiplier)
+    }
 
     val activeIndex = remember(lyricsList, adjustedProgress) {
         if (lyricsList.isEmpty()) -1
@@ -7320,7 +8594,7 @@ fun AodActiveLyricsBlock(
             Icon(
                 imageVector = Icons.Default.Lyrics,
                 contentDescription = null,
-                tint = theme.primaryColor.copy(alpha = 0.55f),
+                tint = dimOledColor(theme.primaryColor.copy(alpha = 0.55f)),
                 modifier = Modifier.size(24.dp)
             )
             Spacer(modifier = Modifier.height(6.dp))
@@ -7329,7 +8603,7 @@ fun AodActiveLyricsBlock(
                 fontSize = (lyricsFontSize - 3f).coerceAtLeast(13f).sp,
                 fontWeight = FontWeight.Bold,
                 fontFamily = fontFamily,
-                color = theme.primaryColor.copy(alpha = 0.7f),
+                color = dimOledColor(theme.primaryColor.copy(alpha = 0.7f)),
                 textAlign = textAlign,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -7347,23 +8621,32 @@ fun AodActiveLyricsBlock(
             AnimatedContent(
                 targetState = activeIndex,
                 transitionSpec = {
-                    (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
-                     slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
-                        .togetherWith(
-                            fadeOut(animationSpec = tween(350, easing = FastOutSlowInEasing)) +
-                            slideOutVertically(animationSpec = tween(350, easing = FastOutSlowInEasing)) { -it / 8 }
-                        )
+                    if (isOledPowerSaverActive) {
+                        EnterTransition.None.togetherWith(ExitTransition.None)
+                    } else {
+                        (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
+                         slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
+                            .togetherWith(
+                                fadeOut(animationSpec = tween(350, easing = FastOutSlowInEasing)) +
+                                slideOutVertically(animationSpec = tween(350, easing = FastOutSlowInEasing)) { -it / 8 }
+                            )
+                    }
                 },
                 label = "aod_typewriter_crossfade",
                 modifier = Modifier.fillMaxWidth()
             ) { idx ->
+                val useNativeScriptState by com.example.service.MediaStateHolder.useNativeScript.collectAsState()
                 val lineObj = lyricsList.getOrNull(idx) ?: currentLine
                 val pLine = lyricsList.getOrNull(idx - 1)
                 val nLine = lyricsList.getOrNull(idx + 1)
 
+                val lineRaw = if (!useNativeScriptState && lineObj.romanization.isNotBlank()) lineObj.romanization else lineObj.text
+                val pRaw = pLine?.let { if (!useNativeScriptState && it.romanization.isNotBlank()) it.romanization else it.text }
+                val nRaw = nLine?.let { if (!useNativeScriptState && it.romanization.isNotBlank()) it.romanization else it.text }
+
                 val timeSinceStart = (adjustedProgress - lineObj.timeMs).coerceAtLeast(0)
-                val charsToShow = (timeSinceStart / 35f).toInt().coerceIn(0, lineObj.text.length)
-                val displayText = lineObj.text.take(charsToShow)
+                val charsToShow = (timeSinceStart / 35f).toInt().coerceIn(0, lineRaw.length)
+                val displayText = lineRaw.take(charsToShow)
 
                 Column(
                     horizontalAlignment = horizontalAlignment,
@@ -7372,12 +8655,12 @@ fun AodActiveLyricsBlock(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
                 ) {
-                    if (!isMono && pLine != null) {
+                    if (!isMono && pRaw != null) {
                         Text(
-                            text = if (isAllCaps) pLine.text.uppercase(Locale.getDefault()) else pLine.text,
+                            text = if (isAllCaps) pRaw.uppercase(Locale.getDefault()) else pRaw,
                             fontSize = (lyricsFontSize - 4f).coerceAtLeast(12f).sp,
                             fontFamily = fontFamily,
-                            color = theme.secondaryColor.copy(alpha = 0.35f),
+                            color = dimOledColor(theme.secondaryColor.copy(alpha = 0.35f)),
                             textAlign = textAlign,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -7390,10 +8673,10 @@ fun AodActiveLyricsBlock(
                         fontSize = (lyricsFontSize + 3f).sp,
                         fontWeight = fontWeight,
                         fontFamily = fontFamily,
-                        color = theme.primaryColor,
+                        color = dimOledColor(theme.primaryColor),
                         textAlign = textAlign,
                         style = TextStyle(
-                            shadow = Shadow(
+                            shadow = if (isOledPowerSaverActive) null else Shadow(
                                 color = theme.primaryColor.copy(alpha = 0.65f),
                                 blurRadius = 22f
                             )
@@ -7407,7 +8690,7 @@ fun AodActiveLyricsBlock(
                             fontSize = (lyricsFontSize * 0.74f).coerceAtLeast(11f).sp,
                             fontStyle = FontStyle.Italic,
                             fontFamily = fontFamily,
-                            color = theme.secondaryColor.copy(alpha = 0.85f),
+                            color = dimOledColor(theme.secondaryColor.copy(alpha = 0.85f)),
                             textAlign = textAlign,
                             modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
                         )
@@ -7418,17 +8701,17 @@ fun AodActiveLyricsBlock(
                             text = formattedMeaning,
                             fontSize = (lyricsFontSize * 0.70f).coerceAtLeast(10.5f).sp,
                             fontFamily = fontFamily,
-                            color = theme.primaryColor.copy(alpha = 0.8f),
+                            color = dimOledColor(theme.primaryColor.copy(alpha = 0.8f)),
                             textAlign = textAlign,
                             modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
                         )
                     }
-                    if (!isMono && nLine != null) {
+                    if (!isMono && nRaw != null) {
                         Text(
-                            text = if (isAllCaps) nLine.text.uppercase(Locale.getDefault()) else nLine.text,
+                            text = if (isAllCaps) nRaw.uppercase(Locale.getDefault()) else nRaw,
                             fontSize = (lyricsFontSize - 3f).coerceAtLeast(12f).sp,
                             fontFamily = fontFamily,
-                            color = theme.secondaryColor.copy(alpha = 0.45f),
+                            color = dimOledColor(theme.secondaryColor.copy(alpha = 0.45f)),
                             textAlign = textAlign,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -7440,15 +8723,20 @@ fun AodActiveLyricsBlock(
         }
         else -> {
             // True OLED Spotlight & Synced Lyrics (Pure black background, zero glowing container box)
+            val useNativeScriptState by com.example.service.MediaStateHolder.useNativeScript.collectAsState()
             AnimatedContent(
                 targetState = activeIndex,
                 transitionSpec = {
-                    (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
-                     slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
-                        .togetherWith(
-                            fadeOut(animationSpec = tween(350, easing = FastOutSlowInEasing)) +
-                            slideOutVertically(animationSpec = tween(350, easing = FastOutSlowInEasing)) { -it / 8 }
-                        )
+                    if (isOledPowerSaverActive) {
+                        EnterTransition.None.togetherWith(ExitTransition.None)
+                    } else {
+                        (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
+                         slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
+                            .togetherWith(
+                                fadeOut(animationSpec = tween(350, easing = FastOutSlowInEasing)) +
+                                slideOutVertically(animationSpec = tween(350, easing = FastOutSlowInEasing)) { -it / 8 }
+                            )
+                    }
                 },
                 label = "aod_active_block_crossfade",
                 modifier = Modifier.fillMaxWidth()
@@ -7458,6 +8746,11 @@ fun AodActiveLyricsBlock(
                 val nLine = lyricsList.getOrNull(idx + 1)
                 val anLine = lyricsList.getOrNull(idx + 2)
 
+                val activeDisplayText = if (!useNativeScriptState && lineObj.romanization.isNotBlank()) lineObj.romanization else lineObj.text
+                val pDisplayText = pLine?.let { if (!useNativeScriptState && it.romanization.isNotBlank()) it.romanization else it.text }
+                val nDisplayText = nLine?.let { if (!useNativeScriptState && it.romanization.isNotBlank()) it.romanization else it.text }
+                val anDisplayText = anLine?.let { if (!useNativeScriptState && it.romanization.isNotBlank()) it.romanization else it.text }
+
                 Column(
                     horizontalAlignment = horizontalAlignment,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -7465,13 +8758,13 @@ fun AodActiveLyricsBlock(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
                 ) {
-                    if (!isMono && pLine != null && pLine.text.isNotBlank()) {
+                    if (!isMono && pDisplayText != null && pDisplayText.isNotBlank()) {
                         Text(
-                            text = if (isAllCaps) pLine.text.uppercase(Locale.getDefault()) else pLine.text,
+                            text = if (isAllCaps) pDisplayText.uppercase(Locale.getDefault()) else pDisplayText,
                             fontSize = (lyricsFontSize - 4f).coerceAtLeast(12f).sp,
                             fontWeight = FontWeight.Medium,
                             fontFamily = fontFamily,
-                            color = theme.secondaryColor.copy(alpha = 0.35f),
+                            color = dimOledColor(theme.secondaryColor.copy(alpha = 0.35f)),
                             textAlign = textAlign,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -7486,13 +8779,13 @@ fun AodActiveLyricsBlock(
                             .fillMaxWidth()
                             .padding(vertical = 4.dp)
                     ) {
-                        if (lineObj.romanization.isNotBlank()) {
+                        if (useNativeScriptState && lineObj.romanization.isNotBlank() && lineObj.romanization != lineObj.text) {
                             Text(
                                 text = if (isAllCaps) lineObj.romanization.uppercase(Locale.getDefault()) else lineObj.romanization,
                                 fontSize = (lyricsFontSize * 0.70f).coerceAtLeast(11f).sp,
                                 fontWeight = FontWeight.SemiBold,
                                 fontFamily = fontFamily,
-                                color = theme.secondaryColor.copy(alpha = 0.85f),
+                                color = dimOledColor(theme.secondaryColor.copy(alpha = 0.85f)),
                                 textAlign = textAlign,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -7500,24 +8793,29 @@ fun AodActiveLyricsBlock(
                             )
                         }
                         val isWordSyncEnabled by com.example.service.MediaStateHolder.isWordByWordSync.collectAsState()
-                        com.example.ui.components.WordByWordLyricLine(
+                        val isCleanSimpleStyle = displayStyle.equals("Simple", ignoreCase = true) ||
+                            displayStyle.equals("Classic", ignoreCase = true)
+                        WordByWordLyricLine(
                             line = lineObj,
-                            displayText = lineObj.text,
+                            displayText = activeDisplayText,
                             currentProgressMs = adjustedProgress,
                             isActive = idx == activeIndex,
-                            isWordSyncEnabled = isWordSyncEnabled,
-                            primaryColor = theme.primaryColor,
+                            isWordSyncEnabled = isWordSyncEnabled && !isCleanSimpleStyle,
+                            primaryColor = if (isCleanSimpleStyle) Color.White else theme.primaryColor,
                             secondaryColor = theme.secondaryColor,
                             fontSize = (if (isMono) lyricsFontSize + 4f else lyricsFontSize + 2f).sp,
                             fontWeight = fontWeight,
                             fontFamily = fontFamily,
                             textAlign = textAlign,
                             lineHeight = (lyricsFontSize + 8f).sp,
-                            shadow = Shadow(
-                                color = theme.primaryColor.copy(alpha = 0.65f),
-                                blurRadius = 22f
-                            ),
+                            shadow = when {
+                                isOledPowerSaverActive -> null
+                                isCleanSimpleStyle -> Shadow(color = Color.Black.copy(alpha = 0.8f), blurRadius = 4f)
+                                else -> Shadow(color = theme.primaryColor.copy(alpha = 0.65f), blurRadius = 22f)
+                            },
                             isAllCaps = isAllCaps,
+                            textBrightnessMultiplier = brightnessMultiplier,
+                            disableGlowShadow = isOledPowerSaverActive,
                             modifier = Modifier.fillMaxWidth()
                         )
                         if (showTranslationInAod && lineObj.translation.isNotBlank()) {
@@ -7526,7 +8824,7 @@ fun AodActiveLyricsBlock(
                                 fontSize = (lyricsFontSize * 0.74f).coerceAtLeast(11f).sp,
                                 fontStyle = FontStyle.Italic,
                                 fontFamily = fontFamily,
-                                color = theme.secondaryColor.copy(alpha = 0.85f),
+                                color = dimOledColor(theme.secondaryColor.copy(alpha = 0.85f)),
                                 textAlign = textAlign,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -7538,7 +8836,7 @@ fun AodActiveLyricsBlock(
                                 text = if (isAllCaps) lineObj.meaning.uppercase(Locale.getDefault()) else lineObj.meaning,
                                 fontSize = (lyricsFontSize * 0.70f).coerceAtLeast(10.5f).sp,
                                 fontFamily = fontFamily,
-                                color = theme.primaryColor.copy(alpha = 0.8f),
+                                color = dimOledColor(theme.primaryColor.copy(alpha = 0.8f)),
                                 textAlign = textAlign,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -7547,13 +8845,13 @@ fun AodActiveLyricsBlock(
                         }
                     }
 
-                    if (!isMono && nLine != null && nLine.text.isNotBlank()) {
+                    if (!isMono && nDisplayText != null && nDisplayText.isNotBlank()) {
                         Text(
-                            text = if (isAllCaps) nLine.text.uppercase(Locale.getDefault()) else nLine.text,
+                            text = if (isAllCaps) nDisplayText.uppercase(Locale.getDefault()) else nDisplayText,
                             fontSize = (lyricsFontSize - 3f).coerceAtLeast(13f).sp,
                             fontWeight = FontWeight.SemiBold,
                             fontFamily = fontFamily,
-                            color = theme.secondaryColor.copy(alpha = 0.50f),
+                            color = dimOledColor(theme.secondaryColor.copy(alpha = 0.50f)),
                             textAlign = textAlign,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -7561,13 +8859,13 @@ fun AodActiveLyricsBlock(
                         )
                     }
 
-                    if (!isMono && anLine != null && anLine.text.isNotBlank()) {
+                    if (!isMono && anDisplayText != null && anDisplayText.isNotBlank()) {
                         Text(
-                            text = if (isAllCaps) anLine.text.uppercase(Locale.getDefault()) else anLine.text,
+                            text = if (isAllCaps) anDisplayText.uppercase(Locale.getDefault()) else anDisplayText,
                             fontSize = (lyricsFontSize - 5f).coerceAtLeast(11f).sp,
                             fontWeight = FontWeight.Normal,
                             fontFamily = fontFamily,
-                            color = theme.secondaryColor.copy(alpha = 0.25f),
+                            color = dimOledColor(theme.secondaryColor.copy(alpha = 0.25f)),
                             textAlign = textAlign,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -7594,7 +8892,9 @@ fun FloatingOverlayHUD(
     onClose: () -> Unit,
     onOpenSpotifyStage: (() -> Unit)? = null,
     onLaunchAmbientListening: (() -> Unit)? = null,
-    viewModel: LyricsViewModel? = null
+    viewModel: LyricsViewModel? = null,
+    isPremiumActive: Boolean = false,
+    onRequireUnlock: ((String) -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
 
@@ -7603,12 +8903,60 @@ fun FloatingOverlayHUD(
     var sizePreset by remember { mutableStateOf("Standard") }
     var customWidthDp by remember { mutableStateOf(340f) }
     var customHeightDp by remember { mutableStateOf(165f) }
-    var layoutMode by remember { mutableStateOf(settings.lyricsLayout) }
-    var previewOpacity by remember { mutableStateOf(settings.overlayOpacity) }
+    var localLineMode by remember(settings.floatingLineMode, settings.lyricsLayout) {
+        mutableStateOf(
+            settings.floatingLineMode.ifBlank {
+                if (settings.lyricsLayout == "Horizontal Single") "MonoLine" else "MultiLine"
+            }
+        )
+    }
+    var localAlignment by remember(settings.floatingAlignment) {
+        mutableStateOf(settings.floatingAlignment.ifBlank { "Center" })
+    }
+    var localFontSize by remember(settings.overlayFontSize) {
+        mutableStateOf(settings.overlayFontSize)
+    }
+    var localGhostLock by remember(settings.isGhostLockEnabled) {
+        mutableStateOf(settings.isGhostLockEnabled)
+    }
+    var previewOpacity by remember(settings.overlayOpacity) {
+        mutableStateOf(settings.overlayOpacity)
+    }
     val density = LocalDensity.current
 
-    val (dynamicColor, inactiveColor) = remember(settings.overlayColorPalette, theme.primaryColor) {
-        OverlayThemeConfig.resolvePaletteColors(settings.overlayColorPalette, theme.primaryColor)
+    val effectiveLineMode = if (viewModel != null) {
+        settings.floatingLineMode.ifBlank {
+            if (settings.lyricsLayout == "Horizontal Single") "MonoLine" else "MultiLine"
+        }
+    } else localLineMode
+    val isMonoHud = effectiveLineMode.equals("MonoLine", ignoreCase = true) ||
+        settings.lyricsLayout == "Horizontal Single"
+    val effectiveAlignment = if (viewModel != null) settings.floatingAlignment else localAlignment
+    val effectiveFontSize = if (viewModel != null) settings.overlayFontSize else localFontSize
+    val effectiveGhostLock = (if (viewModel != null) settings.isGhostLockEnabled else localGhostLock) && isPremiumActive
+    val effectiveOpacity = if (viewModel != null) settings.overlayOpacity else previewOpacity
+
+    val hudHAlignment = when (effectiveAlignment.lowercase()) {
+        "left" -> Alignment.Start
+        "right" -> Alignment.End
+        else -> Alignment.CenterHorizontally
+    }
+    val hudTAlignment = when (effectiveAlignment.lowercase()) {
+        "left" -> TextAlign.Start
+        "right" -> TextAlign.End
+        else -> TextAlign.Center
+    }
+
+    val effectiveOverlayPalette = if (
+        isPremiumActive || PremiumCatalog.isOverlayPaletteFree(settings.overlayColorPalette)
+    ) {
+        settings.overlayColorPalette
+    } else {
+        "Diamond White"
+    }
+
+    val (dynamicColor, inactiveColor) = remember(effectiveOverlayPalette, theme.primaryColor, settings.overlayHexColor) {
+        OverlayThemeConfig.resolvePaletteColors(effectiveOverlayPalette, theme.primaryColor, settings.overlayHexColor)
     }
     val resolvedWeight = remember(settings.overlayFontWeight) {
         OverlayThemeConfig.resolveFontWeight(settings.overlayFontWeight)
@@ -7619,6 +8967,10 @@ fun FloatingOverlayHUD(
 
     // Active lyric with manual sync delay correction
     val offsetState by MediaStateHolder.lyricsOffset.collectAsState()
+    val isWordSyncHud by MediaStateHolder.isWordByWordSync.collectAsState()
+    val hasHudSongWordSync = remember(lyricsList) { lyricsList.any { it.words.isNotEmpty() } }
+    val isHudWordSyncUnavailable = lyricsList.isNotEmpty() && !hasHudSongWordSync
+    val effectiveWordSyncHud = isWordSyncHud && isPremiumActive && hasHudSongWordSync
     val correctedProgress = progress + offsetState
     val activeIndex = remember(lyricsList, correctedProgress) {
         if (lyricsList.isEmpty()) -1
@@ -7633,19 +8985,19 @@ fun FloatingOverlayHUD(
     val textStyleActive = TextStyle(
         color = dynamicColor,
         fontWeight = resolvedWeight,
-        fontSize = settings.overlayFontSize.sp,
+        fontSize = effectiveFontSize.sp,
         fontFamily = fontFamily,
         shadow = textShadow,
-        textAlign = TextAlign.Center
+        textAlign = hudTAlignment
     )
 
     val textStyleInactive = TextStyle(
         color = inactiveColor,
         fontWeight = if (resolvedWeight == FontWeight.Black || resolvedWeight == FontWeight.ExtraBold) FontWeight.Medium else FontWeight.Normal,
-        fontSize = (settings.overlayFontSize - 2).coerceAtLeast(10f).sp,
+        fontSize = (effectiveFontSize - 2).coerceAtLeast(10f).sp,
         fontFamily = fontFamily,
         shadow = textShadow,
-        textAlign = TextAlign.Center
+        textAlign = hudTAlignment
     )
 
     Box(
@@ -7759,10 +9111,29 @@ fun FloatingOverlayHUD(
                 label = "sim_play_pulse"
             )
 
-            var showControlsWhenLocked by remember { mutableStateOf(false) }
-            val isGhostLocked = isTouchLocked && settings.isGhostLockEnabled && !showControlsWhenLocked
-            val effectiveActiveColor = remember(isGhostLocked, settings.overlayColorPalette, dynamicColor, settings.overlayHexColor) {
-                if (isGhostLocked || settings.overlayColorPalette == "Custom Hex") {
+            var showCornerLockIcon by remember { mutableStateOf(false) }
+            val isGhostLocked = isTouchLocked
+
+            LaunchedEffect(isTouchLocked) {
+                if (isTouchLocked) {
+                    showCornerLockIcon = true
+                    delay(1500)
+                    showCornerLockIcon = false
+                } else {
+                    showCornerLockIcon = false
+                }
+            }
+
+            LaunchedEffect(isTouchLocked, showCornerLockIcon) {
+                if (isTouchLocked && showCornerLockIcon) {
+                    delay(4500)
+                    showCornerLockIcon = false
+                }
+            }
+
+            // Preserve exact lyric color when locked; never overwrite palette color on lock
+            val effectiveActiveColor = remember(effectiveOverlayPalette, dynamicColor, settings.overlayHexColor) {
+                if (effectiveOverlayPalette == "Custom Hex") {
                     OverlayThemeConfig.parseHexColor(settings.overlayHexColor, dynamicColor)
                 } else {
                     dynamicColor
@@ -7787,44 +9158,44 @@ fun FloatingOverlayHUD(
                 }
             }
 
-            val cardContainerColor = remember(settings.overlayBackgroundStyle, previewOpacity, isGhostLocked) {
+            val cardContainerColor = remember(settings.overlayBackgroundStyle, effectiveOpacity, isGhostLocked) {
                 if (isGhostLocked) {
                     Color.Transparent
                 } else {
                     when (settings.overlayBackgroundStyle) {
-                        "Deep Obsidian" -> Color(0xFF000000).copy(alpha = (previewOpacity + 0.15f).coerceAtMost(1f))
-                        "High Contrast Outline" -> Color(0xFF050505).copy(alpha = previewOpacity)
-                        "Minimal Edge" -> Color(0xFF000000).copy(alpha = (previewOpacity * 0.75f).coerceIn(0.1f, 1f))
-                        else -> Color(0xF207070B).copy(alpha = previewOpacity)
+                        "Deep Obsidian" -> Color(0xFF000000).copy(alpha = (effectiveOpacity + 0.15f).coerceAtMost(1f))
+                        "High Contrast Outline" -> Color(0xFF050505).copy(alpha = effectiveOpacity)
+                        "Minimal Edge" -> Color(0xFF000000).copy(alpha = (effectiveOpacity * 0.75f).coerceIn(0.1f, 1f))
+                        else -> Color(0xF207070B).copy(alpha = effectiveOpacity)
                     }
                 }
             }
 
-            Card(
+            Box(
                 modifier = Modifier
                     .offset { dragOffset }
                     .width(customWidthDp.dp)
                     .wrapContentHeight()
-                    .pointerInput(isTouchLocked) {
-                        if (!isTouchLocked) {
-                            detectDragGestures { change, dragAmount ->
-                                change.consume()
-                                dragOffset = androidx.compose.ui.unit.IntOffset(
-                                    (dragOffset.x + dragAmount.x).roundToInt(),
-                                    (dragOffset.y + dragAmount.y).roundToInt()
-                                )
-                            }
-                        }
-                    }
-                    .pointerInput(isTouchLocked) {
-                        detectTapGestures(
-                            onDoubleTap = {
-                                if (isTouchLocked) {
-                                    showControlsWhenLocked = !showControlsWhenLocked
-                                }
-                            }
+            ) {
+            val hudDragModifier = if (!isTouchLocked) {
+                Modifier.pointerInput(Unit) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        dragOffset = androidx.compose.ui.unit.IntOffset(
+                            (dragOffset.x + dragAmount.x).roundToInt(),
+                            (dragOffset.y + dragAmount.y).roundToInt()
                         )
                     }
+                }
+            } else {
+                Modifier
+            }
+
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .wrapContentHeight()
+                    .then(hudDragModifier)
                     .testTag("floating_overlay_card"),
                 shape = RoundedCornerShape(20.dp),
                 border = cardBorder,
@@ -7838,65 +9209,7 @@ fun FloatingOverlayHUD(
                         .padding(horizontal = 14.dp, vertical = if (isGhostLocked) 2.dp else 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    AnimatedVisibility(
-                        visible = isTouchLocked && showControlsWhenLocked,
-                        enter = fadeIn() + expandVertically(),
-                        exit = fadeOut() + shrinkVertically()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black.copy(alpha = 0.9f))
-                                .border(1.dp, effectiveActiveColor.copy(alpha = 0.8f), RoundedCornerShape(12.dp))
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Lock, contentDescription = null, tint = effectiveActiveColor, modifier = Modifier.size(15.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Column {
-                                    Text("Ghost-Lock Active", fontSize = 11.sp, color = Color.White, fontWeight = FontWeight.ExtraBold)
-                                    Text("Double-tap lyrics to re-hide", fontSize = 8.5.sp, color = Color.LightGray.copy(alpha = 0.8f))
-                                }
-                            }
-                            val hudUnlockFg = effectiveActiveColor.contrastForeground()
-                            Button(
-                                onClick = {
-                                    showControlsWhenLocked = false
-                                    onUnlock()
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = effectiveActiveColor, contentColor = hudUnlockFg),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.heightIn(min = 34.dp).testTag("floating_unlock_banner_btn")
-                            ) {
-                                Icon(Icons.Default.LockOpen, contentDescription = null, tint = hudUnlockFg, modifier = Modifier.size(13.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Unlock Panel", fontSize = 11.sp, color = hudUnlockFg, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
-                            }
-                        }
-                    }
-
-                    if (!isTouchLocked || showControlsWhenLocked || !settings.isGhostLockEnabled) {
-                        // Touch lock status message banner
-                        if (isTouchLocked) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(dynamicColor.copy(alpha = 0.15f), RoundedCornerShape(6.dp))
-                                    .padding(vertical = 4.dp, horizontal = 8.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Lock, contentDescription = "Locked", tint = dynamicColor, modifier = Modifier.size(12.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Touch-Locked Overlay", fontSize = 9.5.sp, color = dynamicColor, fontWeight = FontWeight.Bold)
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                        }
-
+                    if (!isTouchLocked) {
                         // Handle indicator
                         Box(
                             modifier = Modifier
@@ -7907,7 +9220,7 @@ fun FloatingOverlayHUD(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        // Toolbar Row
+                        // Decluttered Toolbar Row (Lock + Title + Minimize/Options/Close)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -7915,24 +9228,24 @@ fun FloatingOverlayHUD(
                         ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (isTouchLocked) {
-                                IconButton(onClick = onUnlock, modifier = Modifier.size(30.dp).testTag("overlay_unlock_btn")) {
+                                IconButton(onClick = onUnlock, modifier = Modifier.size(36.dp).testTag("overlay_unlock_btn")) {
                                     Icon(
                                         imageVector = Icons.Default.Lock,
                                         contentDescription = "Unlock",
                                         tint = dynamicColor,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
                             } else {
                                 IconButton(
                                     onClick = { viewModel?.updateTouchLocked(true) },
-                                    modifier = Modifier.size(30.dp).testTag("overlay_lock_btn")
+                                    modifier = Modifier.size(36.dp).testTag("overlay_lock_btn")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.LockOpen,
                                         contentDescription = "Lock Overlay",
-                                        tint = Color.White.copy(alpha = 0.65f),
-                                        modifier = Modifier.size(16.dp)
+                                        tint = Color.White.copy(alpha = 0.75f),
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
                             }
@@ -7970,79 +9283,38 @@ fun FloatingOverlayHUD(
                         }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (viewModel != null) {
-                                val useNative by viewModel.useNativeScriptLyrics.collectAsState()
-                                IconButton(
-                                    onClick = { viewModel.toggleScriptLyrics() },
-                                    modifier = Modifier.size(28.dp).testTag("floating_script_toggle")
-                                ) {
-                                    Text(
-                                        text = if (useNative) "देव" else "Eng",
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.Black,
-                                        color = dynamicColor
-                                    )
-                                }
-
-                                IconButton(
-                                    onClick = {
-                                        if (onLaunchAmbientListening != null) {
-                                            onLaunchAmbientListening()
-                                        } else {
-                                            viewModel.startAmbientAudioRecognition()
-                                        }
-                                    },
-                                    modifier = Modifier.size(28.dp).testTag("floating_hear_again")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Hearing,
-                                        contentDescription = "Song Identifier",
-                                        tint = Color(0xFF4AE3B5),
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                }
-                            }
-                            if (onOpenSpotifyStage != null) {
-                                IconButton(
-                                    onClick = onOpenSpotifyStage,
-                                    modifier = Modifier.size(28.dp).testTag("floating_open_stage")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Fullscreen,
-                                        contentDescription = "Open Fullscreen Karaoke Stage",
-                                        tint = Color.White.copy(alpha = 0.85f),
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            }
-                            IconButton(onClick = { isMinimized = true }, modifier = Modifier.size(28.dp)) {
+                            IconButton(onClick = { isMinimized = true }, modifier = Modifier.size(36.dp)) {
                                 Icon(
                                     imageVector = Icons.Default.Minimize,
                                     contentDescription = "Minimize to Floating Bubble",
-                                    tint = Color.White.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(16.dp)
+                                    tint = Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
-                            IconButton(onClick = { isSettingsOpen = !isSettingsOpen }, modifier = Modifier.size(28.dp)) {
+                            IconButton(
+                                onClick = { isSettingsOpen = !isSettingsOpen },
+                                modifier = Modifier.size(36.dp).testTag("overlay_panel_options_btn")
+                            ) {
                                 Icon(
-                                    imageVector = Icons.Default.Settings,
-                                    contentDescription = "Settings",
-                                    tint = if (isSettingsOpen) dynamicColor else Color.White.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(16.dp)
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = "Panel Options",
+                                    tint = if (isSettingsOpen) dynamicColor else Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
-                            IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+                            IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
                                 Icon(
                                     imageVector = Icons.Default.Close,
                                     contentDescription = "Close",
-                                    tint = Color.White.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(16.dp)
+                                    tint = Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                         }
                     }
 
-                    // Settings Control block
+                    // Scrollable Bounded Panel Options Sheet
+                    val hudDynamicFg = dynamicColor.contrastForeground()
                     AnimatedVisibility(
                         visible = isSettingsOpen,
                         enter = expandVertically() + fadeIn(),
@@ -8051,182 +9323,258 @@ fun FloatingOverlayHUD(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 6.dp, bottom = 8.dp)
-                                .background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-                                .padding(10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
+                                .heightIn(max = 240.dp)
+                                .padding(top = 6.dp, bottom = 6.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Black.copy(alpha = 0.78f))
+                                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            // SIZE PRESET & FREE RESIZE
-                            Text(
-                                text = "RESIZABLE POPUP DIMENSIONS (${customWidthDp.toInt()}×${customHeightDp.toInt()}dp)",
-                                fontSize = 8.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color.LightGray.copy(alpha = 0.6f),
-                                letterSpacing = 1.2.sp
-                            )
-                            Spacer(modifier = Modifier.height(5.dp))
-                            val hudDynamicFg = dynamicColor.contrastForeground()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                listOf("Compact", "Standard", "Wide").forEach { preset ->
-                                    val isSelected = sizePreset == preset
-                                    Button(
-                                        onClick = {
-                                            sizePreset = preset
-                                            when (preset) {
-                                                "Compact" -> {
-                                                    customWidthDp = 285f
-                                                    customHeightDp = 125f
-                                                }
-                                                "Standard" -> {
-                                                    customWidthDp = 340f
-                                                    customHeightDp = 165f
-                                                }
-                                                "Wide" -> {
-                                                    customWidthDp = 385f
-                                                    customHeightDp = 230f
-                                                }
-                                            }
-                                        },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = if (isSelected) dynamicColor else Color.White.copy(alpha = 0.08f),
-                                            contentColor = if (isSelected) hudDynamicFg else Color.White
-                                        ),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier.weight(1f).heightIn(min = 32.dp)
-                                    ) {
-                                        Text(preset, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                                    }
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            // LYRICS SYNC ADJUSTMENTS
-                            Text(
-                                text = "FINE-TUNED LYRICS SYNC",
-                                fontSize = 8.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = Color.LightGray.copy(alpha = 0.6f),
-                                letterSpacing = 1.5.sp
-                            )
-                            Spacer(modifier = Modifier.height(5.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Button(
-                                    onClick = { MediaStateHolder.adjustLyricsOffset(-500L) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                    modifier = Modifier.heightIn(min = 30.dp).padding(horizontal = 1.dp)
-                                ) {
-                                    Text("-500ms", fontSize = 8.5.sp, color = Color.White, maxLines = 1, softWrap = false)
-                                }
-                                Button(
-                                    onClick = { MediaStateHolder.adjustLyricsOffset(-100L) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                    modifier = Modifier.heightIn(min = 30.dp).padding(horizontal = 1.dp)
-                                ) {
-                                    Text("-100ms", fontSize = 8.5.sp, color = Color.White, maxLines = 1, softWrap = false)
-                                }
-                                Button(
-                                    onClick = { MediaStateHolder.adjustLyricsOffset(-50L) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                    modifier = Modifier.heightIn(min = 30.dp).padding(horizontal = 1.dp)
-                                ) {
-                                    Text("-50ms", fontSize = 8.5.sp, color = Color.White, maxLines = 1, softWrap = false)
-                                }
-
-                                val offsetSeconds = offsetState / 1000f
-                                val textOffset = if (offsetState == 0L) "Synced (0ms)" else String.format(Locale.getDefault(), "%+dms (%+.2fs)", offsetState, offsetSeconds)
-                                Text(
-                                    text = textOffset,
-                                    color = if (offsetState != 0L) dynamicColor else Color.White,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 10.sp,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 6.dp)
-                                )
-
-                                Button(
-                                    onClick = { MediaStateHolder.adjustLyricsOffset(50L) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                    modifier = Modifier.heightIn(min = 30.dp).padding(horizontal = 1.dp)
-                                ) {
-                                    Text("+50ms", fontSize = 8.5.sp, color = Color.White, maxLines = 1, softWrap = false)
-                                }
-                                Button(
-                                    onClick = { MediaStateHolder.adjustLyricsOffset(100L) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                    modifier = Modifier.heightIn(min = 30.dp).padding(horizontal = 1.dp)
-                                ) {
-                                    Text("+100ms", fontSize = 8.5.sp, color = Color.White, maxLines = 1, softWrap = false)
-                                }
-                                Button(
-                                    onClick = { MediaStateHolder.adjustLyricsOffset(500L) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
-                                    modifier = Modifier.heightIn(min = 30.dp).padding(horizontal = 1.dp)
-                                ) {
-                                    Text("+500ms", fontSize = 8.5.sp, color = Color.White, maxLines = 1, softWrap = false)
-                                }
-
-                                if (offsetState != 0L) {
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    IconButton(
-                                        onClick = { MediaStateHolder.resetLyricsOffset() },
-                                        modifier = Modifier.size(28.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Refresh,
-                                            contentDescription = "Reset",
-                                            tint = dynamicColor,
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                    }
-                                }
-                            }
-
-                            Slider(
-                                value = offsetState.toFloat().coerceIn(-3000f, 3000f),
-                                onValueChange = { MediaStateHolder.setLyricsOffset(it.toLong()) },
-                                valueRange = -3000f..3000f,
-                                modifier = Modifier.fillMaxWidth().height(20.dp).padding(horizontal = 8.dp),
-                                colors = SliderDefaults.colors(
-                                    thumbColor = dynamicColor,
-                                    activeTrackColor = dynamicColor,
-                                    inactiveTrackColor = Color.White.copy(alpha = 0.15f)
-                                )
-                            )
-
-                            Spacer(modifier = Modifier.height(12.dp))
-
-                            // OPACITY CONFIGURATION SLIDER
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Opacity: ${(previewOpacity.coerceIn(0.2f, 0.95f) * 100).toInt()}%",
-                                    fontSize = 9.5.sp,
-                                    color = Color.LightGray,
-                                    fontWeight = FontWeight.Bold
+                                    text = "PANEL OPTIONS",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = dynamicColor,
+                                    letterSpacing = 1.4.sp
                                 )
+                                Text(
+                                    text = "${customWidthDp.toInt()}×${customHeightDp.toInt()}dp",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color.White.copy(alpha = 0.08f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+
+                            // 1. WINDOW SIZE PRESETS
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Text("Window Size", fontSize = 10.sp, color = Color.LightGray, fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("Compact", "Standard", "Wide").forEach { preset ->
+                                        val isSelected = sizePreset == preset
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 34.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (isSelected) dynamicColor else Color.White.copy(alpha = 0.08f))
+                                                .clickable {
+                                                    sizePreset = preset
+                                                    when (preset) {
+                                                        "Compact" -> {
+                                                            customWidthDp = 285f
+                                                            customHeightDp = 125f
+                                                        }
+                                                        "Standard" -> {
+                                                            customWidthDp = 340f
+                                                            customHeightDp = 165f
+                                                        }
+                                                        "Wide" -> {
+                                                            customWidthDp = 385f
+                                                            customHeightDp = 230f
+                                                        }
+                                                    }
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = preset,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSelected) hudDynamicFg else Color.White,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. LINE MODE & ALIGNMENT
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Lyrics Mode & Alignment", fontSize = 10.sp, color = Color.LightGray, fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("MultiLine" to "Multi-Line", "MonoLine" to "Single Line").forEach { (modeVal, label) ->
+                                        val isSelected = effectiveLineMode.equals(modeVal, ignoreCase = true)
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 34.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (isSelected) dynamicColor else Color.White.copy(alpha = 0.08f))
+                                                .clickable {
+                                                    localLineMode = modeVal
+                                                    viewModel?.updateFloatingLineMode(modeVal)
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSelected) hudDynamicFg else Color.White,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    listOf("Left", "Center", "Right").forEach { alignVal ->
+                                        val isSelected = effectiveAlignment.equals(alignVal, ignoreCase = true)
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 32.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (isSelected) dynamicColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.06f))
+                                                .border(1.dp, if (isSelected) dynamicColor else Color.White.copy(alpha = 0.12f), RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    localAlignment = alignVal
+                                                    viewModel?.updateFloatingAlignment(alignVal)
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = alignVal,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSelected) dynamicColor else Color.White,
+                                                maxLines = 1,
+                                                softWrap = false
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3. TEXT SIZE & GHOST LOCK
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color.White.copy(alpha = 0.06f))
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Size", fontSize = 9.5.sp, color = Color.LightGray, fontWeight = FontWeight.Bold)
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(Color.White.copy(alpha = 0.10f))
+                                                .clickable {
+                                                    val next = (effectiveFontSize - 2f).coerceIn(14f, 32f)
+                                                    localFontSize = next
+                                                    viewModel?.updateOverlayFontSize(next)
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("-", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        }
+                                        Text("${effectiveFontSize.toInt()}sp", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.ExtraBold)
+                                        Box(
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(Color.White.copy(alpha = 0.10f))
+                                                .clickable {
+                                                    val next = (effectiveFontSize + 2f).coerceIn(14f, 32f)
+                                                    localFontSize = next
+                                                    viewModel?.updateOverlayFontSize(next)
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("+", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .heightIn(min = 34.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (effectiveGhostLock) dynamicColor.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                                        .border(1.dp, if (effectiveGhostLock) dynamicColor else Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            val next = !effectiveGhostLock
+                                            localGhostLock = next
+                                            viewModel?.updateGhostLockEnabled(next)
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.VisibilityOff,
+                                        contentDescription = "Ghost Lock",
+                                        tint = if (effectiveGhostLock) dynamicColor else Color.LightGray,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (effectiveGhostLock) "Ghost On" else "Ghost Off",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (effectiveGhostLock) dynamicColor else Color.White,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+
+                            // 4. OPACITY SLIDER
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Panel Opacity", fontSize = 10.sp, color = Color.LightGray, fontWeight = FontWeight.Bold)
+                                    Text(
+                                        text = "${(effectiveOpacity.coerceIn(0.2f, 0.95f) * 100).toInt()}%",
+                                        fontSize = 10.sp,
+                                        color = dynamicColor,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
                                 Slider(
-                                    value = previewOpacity.coerceIn(0.2f, 0.95f),
-                                    onValueChange = { previewOpacity = it.coerceIn(0.2f, 0.95f) },
+                                    value = effectiveOpacity.coerceIn(0.2f, 0.95f),
+                                    onValueChange = { next ->
+                                        val clamped = next.coerceIn(0.2f, 0.95f)
+                                        previewOpacity = clamped
+                                        viewModel?.updateOverlayOpacity(clamped)
+                                    },
                                     valueRange = 0.2f..0.95f,
-                                    modifier = Modifier.width(135.dp).height(20.dp),
+                                    modifier = Modifier.fillMaxWidth(),
                                     colors = SliderDefaults.colors(
                                         thumbColor = dynamicColor,
                                         activeTrackColor = dynamicColor,
@@ -8235,43 +9583,124 @@ fun FloatingOverlayHUD(
                                 )
                             }
 
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Fonts, colors, weights & layout options are editable in the Overlay tab",
-                                fontSize = 8.5.sp,
-                                color = Color.White.copy(alpha = 0.55f),
-                                fontFamily = FontFamily.SansSerif,
-                                textAlign = TextAlign.Center
-                            )
+                            // 5. SYNC OFFSET ADJUSTMENTS
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Sync Offset",
+                                        fontSize = 10.sp,
+                                        color = Color.LightGray,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        val textOffset = if (offsetState == 0L) "0ms" else String.format(Locale.getDefault(), "%+dms", offsetState)
+                                        Text(
+                                            text = textOffset,
+                                            color = if (offsetState != 0L) dynamicColor else Color.White,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(end = if (offsetState != 0L) 4.dp else 0.dp)
+                                        )
+                                        if (offsetState != 0L) {
+                                            IconButton(
+                                                onClick = { MediaStateHolder.resetLyricsOffset() },
+                                                modifier = Modifier.size(30.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Refresh,
+                                                    contentDescription = "Reset",
+                                                    tint = dynamicColor,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf(-500L to "-500ms", -100L to "-100ms", -50L to "-50ms").forEach { (delta, label) ->
+                                        Button(
+                                            onClick = { MediaStateHolder.adjustLyricsOffset(delta) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.weight(1f).heightIn(min = 32.dp)
+                                        ) {
+                                            Text(label, fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    listOf(50L to "+50ms", 100L to "+100ms", 500L to "+500ms").forEach { (delta, label) ->
+                                        Button(
+                                            onClick = { MediaStateHolder.adjustLyricsOffset(delta) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                            shape = RoundedCornerShape(8.dp),
+                                            modifier = Modifier.weight(1f).heightIn(min = 32.dp)
+                                        ) {
+                                            Text(label, fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
+                                Slider(
+                                    value = offsetState.toFloat().coerceIn(-3000f, 3000f),
+                                    onValueChange = { MediaStateHolder.setLyricsOffset(it.toLong()) },
+                                    valueRange = -3000f..3000f,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = dynamicColor,
+                                        activeTrackColor = dynamicColor,
+                                        inactiveTrackColor = Color.White.copy(alpha = 0.15f)
+                                    )
+                                )
+                            }
                         }
                     }
 
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    // QUICK SHORTCUTS BAR IN FLOATING LYRICS PANEL: Romanize • Translate • Meaning
-
+                    // QUICK SHORTCUTS BAR IN FLOATING LYRICS PANEL: Romanize • Translate • Context • Word Sync • Song ID • Stage
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
                             .padding(bottom = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // Romanize Shortcut Pill
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(50))
                                 .background(if (!useNativeScriptHud) theme.secondaryColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
                                 .border(1.dp, if (!useNativeScriptHud) theme.secondaryColor else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
-                                .clickable { MediaStateHolder.toggleUseNativeScript() }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .clickable {
+                                    if (viewModel != null) viewModel.toggleScriptLyrics() else MediaStateHolder.toggleUseNativeScript()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("floating_script_toggle"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
                                 text = if (useNativeScriptHud) "देव" else "Eng",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Black,
                                 color = dynamicColor,
                                 maxLines = 1,
@@ -8280,7 +9709,7 @@ fun FloatingOverlayHUD(
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (useNativeScriptHud) "Romanize" else "Romanized",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White,
                                 maxLines = 1,
@@ -8291,7 +9720,7 @@ fun FloatingOverlayHUD(
                         // Translate Shortcut Pill
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(50))
                                 .background(if (effectiveTranslateHud) Color(0xFFFFC107).copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
                                 .border(1.dp, if (effectiveTranslateHud) Color(0xFFFFC107) else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
@@ -8299,19 +9728,19 @@ fun FloatingOverlayHUD(
                                     MediaStateHolder.toggleShowTranslation()
                                     viewModel?.toggleTranslation()
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Translate,
                                 contentDescription = "Translate",
                                 tint = if (effectiveTranslateHud) Color(0xFFFFC107) else Color.White.copy(alpha = 0.75f),
-                                modifier = Modifier.size(11.dp)
+                                modifier = Modifier.size(12.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "Translate",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (effectiveTranslateHud) Color(0xFFFFC107) else Color.White,
                                 maxLines = 1,
@@ -8322,7 +9751,7 @@ fun FloatingOverlayHUD(
                         // Context / Meaning Shortcut Pill
                         Row(
                             modifier = Modifier
-                                .heightIn(min = 28.dp)
+                                .heightIn(min = 34.dp)
                                 .clip(RoundedCornerShape(50))
                                 .background(if (showMeaningHud) dynamicColor.copy(alpha = 0.25f) else Color.White.copy(alpha = 0.08f))
                                 .border(1.dp, if (showMeaningHud) dynamicColor else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
@@ -8330,24 +9759,128 @@ fun FloatingOverlayHUD(
                                     MediaStateHolder.toggleShowMeaning()
                                     viewModel?.toggleMeaning()
                                 }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Default.AutoAwesome,
                                 contentDescription = "Context & Meaning",
                                 tint = if (showMeaningHud) dynamicColor else Color.White.copy(alpha = 0.75f),
-                                modifier = Modifier.size(11.dp)
+                                modifier = Modifier.size(12.dp)
                             )
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "Context",
-                                fontSize = 9.sp,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = if (showMeaningHud) dynamicColor else Color.White,
                                 maxLines = 1,
                                 softWrap = false
                             )
+                        }
+
+                        // Word Sync Shortcut Pill
+                        Row(
+                            modifier = Modifier
+                                .heightIn(min = 34.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(if (effectiveWordSyncHud) dynamicColor.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, if (effectiveWordSyncHud) dynamicColor else Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
+                                .clickable {
+                                    if (!isPremiumActive && onRequireUnlock != null && !isHudWordSyncUnavailable) {
+                                        onRequireUnlock(PremiumCatalog.FEATURE_WORD_BY_WORD)
+                                    } else if (viewModel != null) {
+                                        viewModel.toggleWordByWordSync()
+                                    } else {
+                                        MediaStateHolder.toggleWordByWordSync()
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (!isPremiumActive || isHudWordSyncUnavailable) Icons.Default.Lock else Icons.Default.GraphicEq,
+                                contentDescription = "Word Sync",
+                                tint = if (effectiveWordSyncHud) dynamicColor else Color.White.copy(alpha = 0.75f),
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (effectiveWordSyncHud) "Word Sync" else "Line Sync",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (effectiveWordSyncHud) dynamicColor else Color.White,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+
+                        if (viewModel != null) {
+                            // Song Identifier Shortcut Pill
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 34.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color(0xFF4AE3B5).copy(alpha = 0.14f))
+                                    .border(1.dp, Color(0xFF4AE3B5).copy(alpha = 0.5f), RoundedCornerShape(50))
+                                    .clickable {
+                                        if (onLaunchAmbientListening != null) {
+                                            onLaunchAmbientListening()
+                                        } else {
+                                            viewModel.startAmbientAudioRecognition()
+                                        }
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    .testTag("floating_hear_again"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Hearing,
+                                    contentDescription = "Song Identifier",
+                                    tint = Color(0xFF4AE3B5),
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Identify",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF4AE3B5),
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+
+                        if (onOpenSpotifyStage != null) {
+                            // Fullscreen Karaoke Stage Shortcut Pill
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 34.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(50))
+                                    .clickable { onOpenSpotifyStage() }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    .testTag("floating_open_stage"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Fullscreen,
+                                    contentDescription = "Open Fullscreen Stage",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Stage",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
                     }
@@ -8365,47 +9898,47 @@ fun FloatingOverlayHUD(
                                 .padding(vertical = 16.dp)
                         )
                     } else {
-                        if (layoutMode == "Horizontal Single") {
-                            AnimatedContent(
-                                targetState = activeIndex,
-                                transitionSpec = {
-                                    (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
-                                     slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
-                                        .togetherWith(
-                                            fadeOut(animationSpec = tween(350, easing = FastOutSlowInEasing)) +
-                                            slideOutVertically(animationSpec = tween(350, easing = FastOutSlowInEasing)) { -it / 8 }
-                                        )
-                                },
-                                label = "hud_single_line_crossfade",
+                        if (isMonoHud) {
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 12.dp, horizontal = 4.dp)
-                                    .pointerInput(isTouchLocked) {
-                                        detectTapGestures(
-                                            onDoubleTap = {
-                                                if (isTouchLocked) {
-                                                    showControlsWhenLocked = !showControlsWhenLocked
-                                                }
-                                            }
-                                        )
-                                    }
-                            ) { targetIdx ->
+                                    .height(customHeightDp.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AnimatedContent(
+                                    targetState = activeIndex,
+                                    contentAlignment = Alignment.Center,
+                                    transitionSpec = {
+                                        (fadeIn(animationSpec = tween(450, easing = FastOutSlowInEasing)) +
+                                         slideInVertically(animationSpec = tween(450, easing = FastOutSlowInEasing)) { it / 8 })
+                                            .togetherWith(
+                                                fadeOut(animationSpec = tween(350, easing = FastOutSlowInEasing)) +
+                                                slideOutVertically(animationSpec = tween(350, easing = FastOutSlowInEasing)) { -it / 8 }
+                                            )
+                                    },
+                                    label = "hud_single_line_crossfade",
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp)
+                                ) { targetIdx ->
                                 val activeLineObj = lyricsList.getOrNull(targetIdx)
                                 val rawText = activeLineObj?.text ?: ""
-                                val activeRomanization = activeLineObj?.romanization ?: ""
-                                val activeText = if (!useNativeScriptHud && activeRomanization.isNotBlank()) activeRomanization else rawText
+                                val rawRom = activeLineObj?.romanization ?: ""
+                                val activeRomanization = if (settings.isAllCapsLyrics) rawRom.uppercase(Locale.getDefault()) else rawRom
+                                val activeTextRaw = if (!useNativeScriptHud && rawRom.isNotBlank()) rawRom else rawText
+                                val activeText = if (settings.isAllCapsLyrics) activeTextRaw.uppercase(Locale.getDefault()) else activeTextRaw
                                 val activeTranslation = activeLineObj?.translation ?: ""
                                 val activeMeaning = activeLineObj?.meaning ?: ""
 
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalAlignment = Alignment.CenterHorizontally
+                                    horizontalAlignment = hudHAlignment
                                 ) {
                                     if (useNativeScriptHud && activeRomanization.isNotBlank() && activeRomanization != activeText) {
                                         Text(
                                             text = activeRomanization,
-                                            textAlign = TextAlign.Center,
-                                            fontSize = (settings.overlayFontSize * 0.72f).coerceAtLeast(10f).sp,
+                                            textAlign = hudTAlignment,
+                                            fontSize = (effectiveFontSize * 0.72f).coerceAtLeast(10f).sp,
                                             color = effectiveActiveColor.copy(alpha = 0.8f),
                                             fontWeight = FontWeight.SemiBold,
                                             fontFamily = fontFamily,
@@ -8414,24 +9947,43 @@ fun FloatingOverlayHUD(
                                         )
                                     }
 
-                                    Text(
-                                        text = activeText,
-                                        textAlign = TextAlign.Center,
-                                        style = textStyleActive.copy(
-                                            color = effectiveActiveColor,
+                                    if (activeLineObj != null && effectiveWordSyncHud) {
+                                        WordByWordLyricLine(
+                                            line = activeLineObj,
+                                            displayText = activeText,
+                                            currentProgressMs = correctedProgress,
+                                            isActive = true,
+                                            isWordSyncEnabled = true,
+                                            primaryColor = effectiveActiveColor,
+                                            secondaryColor = Color.White,
+                                            fontSize = (effectiveFontSize + 2f).sp,
                                             fontWeight = resolvedWeight,
-                                            fontSize = (settings.overlayFontSize + 2f).sp
-                                        ),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
+                                            fontFamily = fontFamily,
+                                            textAlign = hudTAlignment,
+                                            shadow = textShadow,
+                                            isAllCaps = settings.isAllCapsLyrics,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    } else {
+                                        Text(
+                                            text = activeText,
+                                            textAlign = hudTAlignment,
+                                            style = textStyleActive.copy(
+                                                color = effectiveActiveColor,
+                                                fontWeight = resolvedWeight,
+                                                fontSize = (effectiveFontSize + 2f).sp
+                                            ),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
 
                                     if (effectiveTranslateHud && activeTranslation.isNotBlank()) {
                                         Spacer(modifier = Modifier.height(3.dp))
                                         val formattedTrans = if (settings.isAllCapsLyrics) activeTranslation.uppercase(Locale.getDefault()) else activeTranslation
                                         Text(
                                             text = "“$formattedTrans”",
-                                            textAlign = TextAlign.Center,
-                                            fontSize = (settings.overlayFontSize * 0.78f).coerceAtLeast(10f).sp,
+                                            textAlign = hudTAlignment,
+                                            fontSize = (effectiveFontSize * 0.78f).coerceAtLeast(10f).sp,
                                             color = Color(0xFFFFD54F).copy(alpha = 0.92f),
                                             fontWeight = FontWeight.Medium,
                                             fontStyle = FontStyle.Italic,
@@ -8455,65 +10007,119 @@ fun FloatingOverlayHUD(
                                             color = effectiveActiveColor.copy(alpha = 0.9f),
                                             lineHeight = 13.sp,
                                             fontFamily = fontFamily,
-                                            textAlign = if (layoutMode == "Vertical Traditional") TextAlign.Start else TextAlign.Center,
+                                            textAlign = hudTAlignment,
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                     }
                                 }
                             }
+                            }
                         } else {
                             val listState = rememberLazyListState()
-                            LaunchedEffect(activeIndex, lyricsList.size) {
-                                if (lyricsList.isNotEmpty() && activeIndex in lyricsList.indices) {
+                            val density = LocalDensity.current
+                            var isUserInteracting by remember { mutableStateOf(false) }
+
+                            LaunchedEffect(listState.interactionSource) {
+                                listState.interactionSource.interactions.collect { interaction ->
+                                    when (interaction) {
+                                        is DragInteraction.Start -> isUserInteracting = true
+                                        is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                                            delay(3000)
+                                            isUserInteracting = false
+                                        }
+                                    }
+                                }
+                            }
+
+                            val activeItemSizePx by remember(activeIndex) {
+                                derivedStateOf {
+                                    listState.layoutInfo.visibleItemsInfo.find { it.index == activeIndex }?.size ?: 0
+                                }
+                            }
+                            val viewportHeightPx by remember {
+                                derivedStateOf { listState.layoutInfo.viewportSize.height }
+                            }
+                            val beforePaddingPx by remember {
+                                derivedStateOf { listState.layoutInfo.beforeContentPadding }
+                            }
+
+                            LaunchedEffect(
+                                activeIndex,
+                                lyricsList.size,
+                                isUserInteracting,
+                                activeItemSizePx,
+                                viewportHeightPx,
+                                beforePaddingPx,
+                                isTouchLocked,
+                                isSettingsOpen,
+                                customHeightDp,
+                                effectiveLineMode,
+                                effectiveTranslateHud,
+                                showMeaningHud,
+                                effectiveFontSize
+                            ) {
+                                if (lyricsList.isNotEmpty() && activeIndex in lyricsList.indices && !isUserInteracting && viewportHeightPx > 0) {
                                     try {
                                         val maxIdx = (lyricsList.size - 1).coerceAtLeast(0)
-                                        val targetIdx = (activeIndex - 1).coerceIn(0, maxIdx)
-                                        listState.animateScrollToItem(targetIdx)
+                                        val targetIdx = activeIndex.coerceIn(0, maxIdx)
+                                        val itemInfo = listState.layoutInfo.visibleItemsInfo.find { it.index == targetIdx }
+                                        val itemSizePx = itemInfo?.size ?: with(density) { 42.dp.roundToPx() }
+                                        val resolvedBeforePad = if (beforePaddingPx > 0) beforePaddingPx else viewportHeightPx / 2
+                                        val scrollOffset = com.example.ui.components.computeCenterScrollOffsetPx(
+                                            viewportHeightPx = viewportHeightPx,
+                                            beforeContentPaddingPx = resolvedBeforePad,
+                                            itemSizePx = itemSizePx
+                                        )
+                                        if (kotlin.math.abs(targetIdx - listState.firstVisibleItemIndex) > 6) {
+                                            listState.scrollToItem(targetIdx, scrollOffset)
+                                        } else {
+                                            listState.animateScrollToItem(targetIdx, scrollOffset)
+                                        }
                                     } catch (_: Throwable) {}
                                 }
                             }
 
                             // Spotify / Apple Music Style High-Contrast Synced Lyrics Stage
-                            LazyColumn(
-                                state = listState,
+                            BoxWithConstraints(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(customHeightDp.dp)
-                                    .pointerInput(isTouchLocked) {
-                                        detectTapGestures(
-                                            onDoubleTap = {
-                                                if (isTouchLocked) {
-                                                    showControlsWhenLocked = !showControlsWhenLocked
-                                                }
-                                            }
-                                        )
-                                    }
-                                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                                    .drawWithContent {
-                                        drawContent()
-                                        // Fade top out
-                                        drawRect(
-                                            brush = Brush.verticalGradient(
-                                                colors = listOf(Color.Transparent, Color.Black),
-                                                startY = 0f,
-                                                endY = 32f
-                                            ),
-                                            blendMode = BlendMode.DstIn
-                                        )
-                                        // Fade bottom out
-                                        drawRect(
-                                            brush = Brush.verticalGradient(
-                                                colors = listOf(Color.Black, Color.Transparent),
-                                                startY = size.height - 32f,
-                                                endY = size.height
-                                            ),
-                                            blendMode = BlendMode.DstIn
-                                        )
-                                    },
-                                horizontalAlignment = if (layoutMode == "Vertical Traditional") Alignment.Start else Alignment.CenterHorizontally,
-                                contentPadding = PaddingValues(vertical = 10.dp)
                             ) {
-                                itemsIndexed(lyricsList) { idx, line ->
+                                val verticalCenterPad = com.example.ui.components.computeLyricsCenterContentPaddingDp(maxHeight)
+                                LazyColumn(
+                                    state = listState,
+                                    userScrollEnabled = !isTouchLocked,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                        .drawWithContent {
+                                            drawContent()
+                                            // Fade top out
+                                            drawRect(
+                                                brush = Brush.verticalGradient(
+                                                    colors = listOf(Color.Transparent, Color.Black),
+                                                    startY = 0f,
+                                                    endY = 32f
+                                                ),
+                                                blendMode = BlendMode.DstIn
+                                            )
+                                            // Fade bottom out
+                                            drawRect(
+                                                brush = Brush.verticalGradient(
+                                                    colors = listOf(Color.Black, Color.Transparent),
+                                                    startY = size.height - 32f,
+                                                    endY = size.height
+                                                ),
+                                                blendMode = BlendMode.DstIn
+                                            )
+                                        },
+                                    horizontalAlignment = hudHAlignment,
+                                    contentPadding = PaddingValues(vertical = verticalCenterPad)
+                                ) {
+                                itemsIndexed(
+                                    items = lyricsList,
+                                    key = { idx, line -> "${idx}_${line.timeMs}_${line.text.hashCode()}" }
+                                ) { idx, line ->
                                     val isActive = idx == activeIndex
                                     val animatedColor by animateColorAsState(
                                         targetValue = if (isActive) effectiveActiveColor else inactiveColor.copy(alpha = 0.45f),
@@ -8551,47 +10157,66 @@ fun FloatingOverlayHUD(
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(if (isGhostLocked) Color.Transparent else animatedBgColor)
                                             .padding(vertical = 5.dp, horizontal = 8.dp),
-                                        horizontalAlignment = if (layoutMode == "Vertical Traditional") Alignment.Start else Alignment.CenterHorizontally
+                                        horizontalAlignment = hudHAlignment
                                     ) {
                                         if (useNativeScriptHud && line.romanization.isNotBlank() && line.romanization != line.text && isActive) {
                                             Text(
                                                 text = if (settings.isAllCapsLyrics) line.romanization.uppercase(Locale.getDefault()) else line.romanization,
-                                                fontSize = (settings.overlayFontSize * 0.72f).coerceAtLeast(10f).sp,
+                                                fontSize = (effectiveFontSize * 0.72f).coerceAtLeast(10f).sp,
                                                 color = effectiveActiveColor.copy(alpha = 0.85f),
                                                 fontWeight = FontWeight.SemiBold,
                                                 fontFamily = fontFamily,
-                                                textAlign = if (layoutMode == "Vertical Traditional") TextAlign.Start else TextAlign.Center,
+                                                textAlign = hudTAlignment,
                                                 modifier = Modifier.fillMaxWidth()
                                             )
                                         }
 
-                                        Text(
-                                            text = lineDisplayText,
-                                            style = if (isActive) {
-                                                textStyleActive.copy(
-                                                    color = animatedColor,
-                                                    fontWeight = resolvedWeight,
-                                                    fontSize = (settings.overlayFontSize + 2f).sp
-                                                )
-                                            } else {
-                                                textStyleInactive.copy(
-                                                    color = animatedColor
-                                                )
-                                            },
-                                            modifier = Modifier.fillMaxWidth(),
-                                            textAlign = if (layoutMode == "Vertical Traditional") TextAlign.Start else TextAlign.Center
-                                        )
+                                        if (isActive && effectiveWordSyncHud) {
+                                            WordByWordLyricLine(
+                                                line = line,
+                                                displayText = lineDisplayText,
+                                                currentProgressMs = correctedProgress,
+                                                isActive = true,
+                                                isWordSyncEnabled = true,
+                                                primaryColor = animatedColor,
+                                                secondaryColor = Color.White,
+                                                fontSize = (effectiveFontSize + 2f).sp,
+                                                fontWeight = resolvedWeight,
+                                                fontFamily = fontFamily,
+                                                textAlign = hudTAlignment,
+                                                shadow = textShadow,
+                                                isAllCaps = settings.isAllCapsLyrics,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        } else {
+                                            Text(
+                                                text = lineDisplayText,
+                                                style = if (isActive) {
+                                                    textStyleActive.copy(
+                                                        color = animatedColor,
+                                                        fontWeight = resolvedWeight,
+                                                        fontSize = (effectiveFontSize + 2f).sp
+                                                    )
+                                                } else {
+                                                    textStyleInactive.copy(
+                                                        color = animatedColor
+                                                    )
+                                                },
+                                                modifier = Modifier.fillMaxWidth(),
+                                                textAlign = hudTAlignment
+                                            )
+                                        }
 
                                         if (effectiveTranslateHud && isActive && line.translation.isNotBlank()) {
                                             val hudTransText = if (settings.isAllCapsLyrics) line.translation.uppercase(Locale.getDefault()) else line.translation
                                             Text(
                                                 text = "“$hudTransText”",
-                                                fontSize = (settings.overlayFontSize * 0.76f).coerceAtLeast(10f).sp,
+                                                fontSize = (effectiveFontSize * 0.76f).coerceAtLeast(10f).sp,
                                                 color = Color(0xFFFFD54F).copy(alpha = 0.92f),
                                                 fontStyle = FontStyle.Italic,
                                                 fontWeight = FontWeight.Medium,
                                                 fontFamily = fontFamily,
-                                                textAlign = if (layoutMode == "Vertical Traditional") TextAlign.Start else TextAlign.Center,
+                                                textAlign = hudTAlignment,
                                                 modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
                                             )
                                         }
@@ -8606,17 +10231,18 @@ fun FloatingOverlayHUD(
                                                 color = effectiveActiveColor.copy(alpha = 0.9f),
                                                 lineHeight = 13.sp,
                                                 fontFamily = fontFamily,
-                                                textAlign = if (layoutMode == "Vertical Traditional") TextAlign.Start else TextAlign.Center,
+                                                textAlign = hudTAlignment,
                                                 modifier = Modifier.fillMaxWidth()
                                             )
                                         }
                                     }
                                 }
+                                }
                             }
                         }
                     }
 
-                    if (!isTouchLocked || showControlsWhenLocked) {
+                    if (!isTouchLocked) {
                         Spacer(modifier = Modifier.height(6.dp))
 
                         // Minimal Dynamic Audio Wave Progress Bar Tracker + 2D Corner Resize Grip
@@ -8642,46 +10268,122 @@ fun FloatingOverlayHUD(
                                 )
                             }
 
-                            if (!isTouchLocked) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(dynamicColor.copy(alpha = 0.14f))
-                                        .border(0.5.dp, dynamicColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                                        .pointerInput(Unit) {
-                                            detectDragGestures { change, dragAmount ->
-                                                change.consume()
-                                                val dxDp = with(density) { dragAmount.x.toDp().value }
-                                                val dyDp = with(density) { dragAmount.y.toDp().value }
-                                                customWidthDp = (customWidthDp + dxDp).coerceIn(240f, 420f)
-                                                customHeightDp = (customHeightDp + dyDp).coerceIn(90f, 380f)
-                                                sizePreset = "Custom"
-                                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(dynamicColor.copy(alpha = 0.14f))
+                                    .border(0.5.dp, dynamicColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                    .pointerInput(Unit) {
+                                        detectDragGestures { change, dragAmount ->
+                                            change.consume()
+                                            val dxDp = with(density) { dragAmount.x.toDp().value }
+                                            val dyDp = with(density) { dragAmount.y.toDp().value }
+                                            customWidthDp = (customWidthDp + dxDp).coerceIn(240f, 420f)
+                                            customHeightDp = (customHeightDp + dyDp).coerceIn(90f, 380f)
+                                            sizePreset = "Custom"
                                         }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            imageVector = Icons.Default.OpenInFull,
-                                            contentDescription = "Drag to resize lyrics popup",
-                                            tint = dynamicColor,
-                                            modifier = Modifier.size(11.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(3.dp))
-                                        Text(
-                                            text = "RESIZE",
-                                            fontSize = 7.5.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = dynamicColor
-                                        )
                                     }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.OpenInFull,
+                                        contentDescription = "Drag to resize lyrics popup",
+                                        tint = dynamicColor,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "RESIZE",
+                                        fontSize = 7.5.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = dynamicColor
+                                    )
                                 }
                             }
                         }
                     }
                 }
+            }
+
+            // Invisible top-left corner lock hotspot when locked:
+            // Double-tap to reveal the lock icon, then click it to unlock the panel.
+            if (isTouchLocked) {
+                val cornerAlpha by animateFloatAsState(
+                    targetValue = if (showCornerLockIcon) 1f else 0f,
+                    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                    label = "hud_corner_lock_alpha"
+                )
+                var cornerTapCount by remember { mutableStateOf(0) }
+                var cornerLastTapMs by remember { mutableStateOf(0L) }
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .size(48.dp)
+                        .pointerInput(showCornerLockIcon) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                val downPos = down.position
+                                val downId = down.id
+                                var maxTravelSq = 0f
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == downId }
+                                    if (change == null || !change.pressed) break
+                                    val dx = change.position.x - downPos.x
+                                    val dy = change.position.y - downPos.y
+                                    maxTravelSq = kotlin.math.max(maxTravelSq, dx * dx + dy * dy)
+                                }
+                                val slop = viewConfiguration.touchSlop * 2.5f
+                                if (maxTravelSq <= slop * slop) {
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    if (showCornerLockIcon) {
+                                        cornerTapCount = 0
+                                        cornerLastTapMs = 0L
+                                        showCornerLockIcon = false
+                                        onUnlock()
+                                    } else {
+                                        if (now - cornerLastTapMs <= 1000L) {
+                                            cornerTapCount += 1
+                                        } else {
+                                            cornerTapCount = 1
+                                        }
+                                        cornerLastTapMs = now
+                                        if (cornerTapCount >= 2) {
+                                            cornerTapCount = 0
+                                            cornerLastTapMs = 0L
+                                            showCornerLockIcon = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .testTag("floating_hud_corner_lock"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (cornerAlpha > 0.01f) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .graphicsLayer(alpha = cornerAlpha)
+                                .clip(CircleShape)
+                                .background(Color(0xDD0B0C14))
+                                .border(1.5.dp, effectiveActiveColor.copy(alpha = 0.9f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = "Tap to unlock overlay",
+                                tint = effectiveActiveColor,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
             }
         }
     }
@@ -8767,8 +10469,8 @@ fun PermissionOnboardingDialog(
                         }
                     }
 
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(40.dp)) {
-                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White.copy(alpha = 0.7f))
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White.copy(alpha = 0.75f))
                     }
                 }
 
@@ -8844,12 +10546,16 @@ fun PermissionOnboardingDialog(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
                 ) {
-                    TextButton(onClick = onDismiss) {
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
                         Text(
                             text = if (hasNotificationAccess && hasOverlayPermission && hasMicPermission) "Done" else "Continue to App",
                             color = theme.primaryColor,
                             fontWeight = FontWeight.ExtraBold,
-                            fontSize = 13.sp
+                            fontSize = 14.sp
                         )
                     }
                 }
@@ -8929,8 +10635,8 @@ fun PermissionItemRow(
                     onClick = onGrantClick,
                     colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = buttonFg),
                     shape = RoundedCornerShape(50),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.heightIn(min = 40.dp)
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.heightIn(min = 44.dp)
                 ) {
                     Text(
                         text = buttonText,

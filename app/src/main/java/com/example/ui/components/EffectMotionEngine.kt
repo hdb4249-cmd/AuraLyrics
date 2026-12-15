@@ -13,11 +13,48 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import com.example.service.MediaStateHolder
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.PI
+import kotlin.math.max
+
+/**
+ * Ensures any palette stop (especially deep user theme colors or dark album art hues)
+ * stays vividly luminous against pure OLED black (#000000) and dimmed AOD hardware brightness
+ * without washing out its hue.
+ */
+private fun ensureLuminousForOled(color: Color, isAodMode: Boolean): Color {
+    val luminance = 0.2126f * color.red + 0.7152f * color.green + 0.0722f * color.blue
+    val minLuminance = if (isAodMode) 0.34f else 0.20f
+    if (luminance >= minLuminance) {
+        return if (isAodMode) {
+            // Subtle vibrancy/brightness polish on dimmed AOD screens while keeping exact hue
+            lerp(color, Color.White, 0.10f).copy(alpha = 1f)
+        } else {
+            color.copy(alpha = 1f)
+        }
+    }
+    // Preserve hue chroma by scaling RGB channels up toward peak saturation first, then gentle white lift
+    val maxCh = max(color.red, max(color.green, color.blue))
+    val chromaBoosted = if (maxCh > 0.04f) {
+        val gain = (0.92f / maxCh).coerceIn(1f, 3.5f)
+        Color(
+            red = (color.red * gain).coerceIn(0f, 1f),
+            green = (color.green * gain).coerceIn(0f, 1f),
+            blue = (color.blue * gain).coerceIn(0f, 1f),
+            alpha = 1f
+        )
+    } else {
+        color.copy(alpha = 1f)
+    }
+    val boostedLum = 0.2126f * chromaBoosted.red + 0.7152f * chromaBoosted.green + 0.0722f * chromaBoosted.blue
+    if (boostedLum >= minLuminance) return chromaBoosted
+    val liftNeeded = ((minLuminance - boostedLum) / (1f - boostedLum).coerceAtLeast(0.01f)).coerceIn(0.12f, 0.58f)
+    return lerp(chromaBoosted, Color.White, liftNeeded).copy(alpha = 1f)
+}
 
 /**
  * Shared runtime motion and musical synchronization state for all in-app,
@@ -46,7 +83,7 @@ class EffectMotionState(
 /**
  * Tracks monotonic elapsed seconds (with smooth play/pause tempo inertia and
  * capped frame delta <= 50ms), active lyric line transition micro-pulses, and
- * smoothly cross-faded multi-stop album colors.
+ * smoothly cross-faded multi-stop user-theme or album-synced colors.
  */
 @Composable
 fun rememberEffectMotionState(
@@ -57,20 +94,20 @@ fun rememberEffectMotionState(
     isAodMode: Boolean = false,
     activeLineIndex: Int? = null
 ): EffectMotionState {
-    // Smooth play/pause velocity damping so transitions never freeze or snap abruptly
+    // Smooth play/pause velocity damping so transitions stay fluid and clearly visible in AOD
     val motionSpeedState = animateFloatAsState(
         targetValue = if (isPlaying) {
-            if (isAodMode) 0.58f else 1.0f
+            if (isAodMode) 0.82f else 1.0f
         } else {
-            if (isAodMode) 0.14f else 0.22f
+            if (isAodMode) 0.34f else 0.30f
         },
         animationSpec = tween(durationMillis = 950, easing = FastOutSlowInEasing),
         label = "effect_motion_speed"
     )
 
-    // Smooth luminance/energy damping when paused or dimmed in AOD
+    // Preserve clear luminance in AOD even when paused (screen hardware brightness already dims AOD)
     val energyScaleState = animateFloatAsState(
-        targetValue = if (isPlaying) 1.0f else if (isAodMode) 0.52f else 0.65f,
+        targetValue = if (isPlaying) 1.0f else if (isAodMode) 0.84f else 0.72f,
         animationSpec = tween(durationMillis = 850, easing = FastOutSlowInEasing),
         label = "effect_energy_scale"
     )
@@ -121,18 +158,34 @@ fun rememberEffectMotionState(
         }
     }
 
-    // Smoothly cross-faded 5-stop color palette combining album aura + theme accents
-    val rawStop0 = auraColors.getOrNull(0) ?: primaryColor
-    val rawStop1 = auraColors.getOrNull(1) ?: secondaryColor
-    val rawStop2 = auraColors.getOrNull(2) ?: primaryColor.copy(
-        red = (primaryColor.red * 0.6f + secondaryColor.red * 0.4f).coerceIn(0f, 1f),
-        green = (primaryColor.green * 0.6f + secondaryColor.green * 0.4f).coerceIn(0f, 1f),
-        blue = (primaryColor.blue * 0.6f + secondaryColor.blue * 0.4f).coerceIn(0f, 1f)
+    // Smoothly cross-faded 5-stop palette:
+    // - When auraColors is non-empty (Album Cover Sync ON): anchor primary/secondary and blend live album stops.
+    // - When auraColors is empty (User Color Combination selected): derive all 5 stops strictly from user theme colors.
+    val midBlend = lerp(primaryColor, secondaryColor, 0.50f)
+    val rawStop0 = ensureLuminousForOled(primaryColor, isAodMode)
+    val rawStop1 = ensureLuminousForOled(secondaryColor, isAodMode)
+    val rawStop2 = ensureLuminousForOled(
+        if (auraColors.isNotEmpty()) auraColors.getOrNull(2) ?: midBlend else midBlend,
+        isAodMode
     )
-    val rawStop3 = auraColors.getOrNull(3) ?: secondaryColor
-    val rawStop4 = auraColors.getOrNull(4) ?: primaryColor
+    val rawStop3 = ensureLuminousForOled(
+        if (auraColors.isNotEmpty()) {
+            auraColors.getOrNull(0) ?: lerp(primaryColor, Color.White, 0.20f)
+        } else {
+            lerp(primaryColor, Color.White, 0.22f)
+        },
+        isAodMode
+    )
+    val rawStop4 = ensureLuminousForOled(
+        if (auraColors.isNotEmpty()) {
+            auraColors.getOrNull(1) ?: lerp(secondaryColor, primaryColor, 0.30f)
+        } else {
+            lerp(secondaryColor, primaryColor, 0.30f)
+        },
+        isAodMode
+    )
 
-    val colorSpec = tween<Color>(durationMillis = 1000, easing = FastOutSlowInEasing)
+    val colorSpec = tween<Color>(durationMillis = 850, easing = FastOutSlowInEasing)
     val c0State = animateColorAsState(rawStop0, colorSpec, label = "aura_c0")
     val c1State = animateColorAsState(rawStop1, colorSpec, label = "aura_c1")
     val c2State = animateColorAsState(rawStop2, colorSpec, label = "aura_c2")

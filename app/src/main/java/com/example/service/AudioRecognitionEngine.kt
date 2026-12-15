@@ -141,13 +141,26 @@ class AudioRecognitionEngine(private val context: Context) {
 
     val recognizedCatalog get() = DEFAULT_CATALOG
 
+    @Volatile
+    private var cancelledByUser: Boolean = false
+
     init {
         // Collect real-time events from AudioCaptureService
         scope.launch {
             AudioCaptureService.isCapturing.collect { capturing ->
                 _isRecording.value = capturing
                 if (!capturing && _state.value is RecognitionState.Listening) {
-                    _state.value = RecognitionState.Idle
+                    val activeMatch = AudioCaptureService.activeMatch.value
+                    val err = AudioCaptureService.terminalError.value
+                    if (activeMatch != null) {
+                        _state.value = RecognitionState.Success(activeMatch.song)
+                    } else if (!cancelledByUser && !err.isNullOrBlank()) {
+                        _state.value = RecognitionState.Error(err)
+                    } else if (!cancelledByUser) {
+                        _state.value = RecognitionState.Error("No matching song detected. Try moving closer to the speaker or searching by lyric.")
+                    } else {
+                        _state.value = RecognitionState.Idle
+                    }
                 }
             }
         }
@@ -173,6 +186,7 @@ class AudioRecognitionEngine(private val context: Context) {
      * Start listening to ambient audio using AudioCaptureService and AudioFingerprintModule.
      */
     fun startListening() {
+        cancelledByUser = false
         _isRecording.value = true
         _state.value = RecognitionState.Listening(emptyList())
 
@@ -196,9 +210,26 @@ class AudioRecognitionEngine(private val context: Context) {
         AudioCaptureService.applyMatchedSongStatic(matchedSong, matchedSong.offsetMs)
     }
 
+    fun clearError() {
+        if (_state.value is RecognitionState.Error) {
+            _state.value = RecognitionState.Idle
+        }
+    }
+
+    fun dismissSuccess() {
+        if (_state.value is RecognitionState.Success) {
+            _state.value = RecognitionState.Idle
+        }
+    }
+
     fun stopListening() {
+        cancelledByUser = true
         AudioCaptureService.stopCapture(context)
         _isRecording.value = false
         _state.value = RecognitionState.Idle
+    }
+
+    fun release() {
+        scope.cancel()
     }
 }

@@ -35,8 +35,8 @@ private val LISSAJOUS_ORBIT_PARAMS = floatArrayOf(
 )
 
 private val DEFAULT_AURA_PALETTE = listOf(
-    Color(0xFF3B1838), // Deep plum/burgundy top
-    Color(0xFF2F1326), // Warm dark burgundy bottom
+    Color(0xFF102235), // Deep midnight ocean slate
+    Color(0xFF0B1626), // Deep atmospheric navy
     Color(0xFF00F2FE), // Cyan accent orbital node
     Color(0xFF4FACFE), // Blue accent orbital node
     Color(0xFF7F00FF)  // Violet accent orbital node
@@ -47,7 +47,7 @@ fun FluidAuraBackground(
     auraColors: List<Color>,
     isPlaying: Boolean,
     modifier: Modifier = Modifier,
-    darkOverlayAlpha: Float = 0.48f
+    darkOverlayAlpha: Float = 0.42f
 ) {
     val activePalette = remember(auraColors) {
         if (auraColors.size >= 5) auraColors else DEFAULT_AURA_PALETTE
@@ -80,18 +80,21 @@ fun FluidAuraBackground(
         val node3 = motionState.colorAt(3)
         val node4 = motionState.colorAt(4)
 
-        // 1. Deep foundation vertical gradient gently tinted by current track palette
-        val topTint = lerp(Color(0xFF3B1838), node0, 0.35f)
-        val upperTint = lerp(Color(0xFF26152A), node4, 0.18f)
-        val bottomTint = lerp(Color(0xFF2F1326), node1, 0.35f)
+        // 1. Deep atmospheric vertical gradient tinted directly by the current song's palette
+        val obsidian = Color(0xFF070910)
+        val topTint = lerp(obsidian, node0, 0.36f)
+        val upperTint = lerp(obsidian, node3, 0.24f)
+        val midTint = lerp(obsidian, node2, 0.16f)
+        val lowerTint = lerp(obsidian, node4, 0.22f)
+        val bottomTint = lerp(obsidian, node1, 0.34f)
 
         drawRect(
             brush = Brush.verticalGradient(
                 colors = listOf(
                     topTint,
                     upperTint,
-                    Color(0xFF121722),
-                    Color(0xFF0E141D),
+                    midTint,
+                    lowerTint,
                     bottomTint
                 )
             ),
@@ -100,8 +103,8 @@ fun FluidAuraBackground(
 
         // 2. Five Parametric Lissajous Harmonic Nodes
         val activeNodes = arrayOf(node2, node3, node4, node1, node2)
-        val alphaScale = 0.52f * energy * (1f + pulse * 0.14f)
-        val alphas = floatArrayOf(0.44f * alphaScale, 0.38f * alphaScale, 0.34f * alphaScale, 0.40f * alphaScale, 0.26f * alphaScale)
+        val alphaScale = 0.60f * energy * (1f + pulse * 0.16f)
+        val alphas = floatArrayOf(0.46f * alphaScale, 0.40f * alphaScale, 0.36f * alphaScale, 0.42f * alphaScale, 0.28f * alphaScale)
 
         for (idx in 0 until 5) {
             val base = idx * 8

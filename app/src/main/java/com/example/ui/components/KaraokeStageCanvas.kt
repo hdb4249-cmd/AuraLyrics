@@ -197,19 +197,54 @@ private fun DrawScope.drawGalaxyShootingStars(
     accentColor: Color,
     secondaryColor: Color
 ) {
-    val starCount = 46
+    // Soft diagonal cosmic nebula veil
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                accentColor.copy(alpha = (0.22f * pulse * energy).coerceIn(0f, 1f)),
+                secondaryColor.copy(alpha = (0.10f * energy).coerceIn(0f, 1f)),
+                Color.Transparent
+            ),
+            center = Offset(w * 0.72f, h * 0.28f),
+            radius = w * 0.68f
+        ),
+        radius = w * 0.68f,
+        center = Offset(w * 0.72f, h * 0.28f),
+        blendMode = BlendMode.Screen
+    )
+
+    val starCount = 52
     for (i in 0 until starCount) {
         val seed = i * 739391
         val sx = (seed % 10000) / 10000f * w
         val sy = ((seed / 10000) % 10000) / 10000f * h
-        val baseAlpha = (sin(t * 1.6f + i * 0.9f) + 1f) * 0.5f
-        val starRadius = (if (i % 5 == 0) 2.2f else 1.2f) * (1f + linePulse * 0.25f)
+        val twinkle = (sin(t * 1.7f + i * 0.9f) + 1f) * 0.5f
+        val starRadius = (if (i % 6 == 0) 2.4f else 1.25f) * (1f + linePulse * 0.22f)
+        val alpha = ((0.18f + 0.66f * twinkle) * energy).coerceIn(0f, 1f)
 
         drawCircle(
-            color = Color.White.copy(alpha = ((0.18f + 0.62f * baseAlpha) * energy).coerceIn(0f, 1f)),
+            color = Color.White.copy(alpha = alpha),
             radius = starRadius,
             center = Offset(sx, sy)
         )
+        if (i % 7 == 0) {
+            val glintLen = 7.5f + twinkle * 4.5f
+            val tint = if (i % 14 == 0) accentColor else Color.White
+            drawLine(
+                color = tint.copy(alpha = (alpha * 0.6f).coerceIn(0f, 1f)),
+                start = Offset(sx - glintLen, sy),
+                end = Offset(sx + glintLen, sy),
+                strokeWidth = 1.0f,
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = tint.copy(alpha = (alpha * 0.6f).coerceIn(0f, 1f)),
+                start = Offset(sx, sy - glintLen),
+                end = Offset(sx, sy + glintLen),
+                strokeWidth = 1.0f,
+                cap = StrokeCap.Round
+            )
+        }
     }
 
     val meteorCount = 3
@@ -220,16 +255,17 @@ private fun DrawScope.drawGalaxyShootingStars(
             val env = sin(progress * PI.toFloat()).coerceIn(0f, 1f)
             val startX = (w * 0.10f) + progress * (w * 0.85f)
             val startY = (h * 0.06f) + progress * (h * 0.58f)
-            val tailLen = 96f + m * 32f
+            val tailLen = 110f + m * 36f
 
             val endX = startX - tailLen * 0.866f
             val endY = startY - tailLen * 0.5f
 
+            // Outer glowing meteor wake
             drawLine(
                 brush = Brush.linearGradient(
                     colors = listOf(
-                        Color.White.copy(alpha = env * energy),
-                        accentColor.copy(alpha = env * 0.7f * energy),
+                        accentColor.copy(alpha = (env * 0.42f * energy).coerceIn(0f, 1f)),
+                        secondaryColor.copy(alpha = (env * 0.16f * energy).coerceIn(0f, 1f)),
                         Color.Transparent
                     ),
                     start = Offset(startX, startY),
@@ -237,32 +273,40 @@ private fun DrawScope.drawGalaxyShootingStars(
                 ),
                 start = Offset(startX, startY),
                 end = Offset(endX, endY),
-                strokeWidth = 2.6f,
+                strokeWidth = 7.5f,
+                cap = StrokeCap.Round,
+                blendMode = BlendMode.Screen
+            )
+
+            // Crisp luminous meteor core
+            drawLine(
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color.White.copy(alpha = env * energy),
+                        accentColor.copy(alpha = env * 0.72f * energy),
+                        Color.Transparent
+                    ),
+                    start = Offset(startX, startY),
+                    end = Offset(endX, endY)
+                ),
+                start = Offset(startX, startY),
+                end = Offset(endX, endY),
+                strokeWidth = 2.4f,
                 cap = StrokeCap.Round
             )
 
             drawCircle(
-                color = Color.White.copy(alpha = env * energy),
-                radius = 3.5f,
-                center = Offset(startX, startY)
+                brush = Brush.radialGradient(
+                    colors = listOf(Color.White.copy(alpha = env * energy), accentColor.copy(alpha = env * 0.4f), Color.Transparent),
+                    center = Offset(startX, startY),
+                    radius = 12f
+                ),
+                radius = 12f,
+                center = Offset(startX, startY),
+                blendMode = BlendMode.Screen
             )
         }
     }
-
-    drawCircle(
-        brush = Brush.radialGradient(
-            colors = listOf(
-                accentColor.copy(alpha = (0.20f * pulse * energy).coerceIn(0f, 1f)),
-                secondaryColor.copy(alpha = (0.08f * energy).coerceIn(0f, 1f)),
-                Color.Transparent
-            ),
-            center = Offset(w * 0.7f, h * 0.3f),
-            radius = w * 0.6f
-        ),
-        radius = w * 0.6f,
-        center = Offset(w * 0.7f, h * 0.3f),
-        blendMode = BlendMode.Screen
-    )
 }
 
 private fun DrawScope.drawBlossomParkFlowers(
@@ -276,7 +320,6 @@ private fun DrawScope.drawBlossomParkFlowers(
     accentPrimary: Color,
     accentSecondary: Color
 ) {
-    // Organic curved teardrop sakura petal path reusable per petal
     val petalPath = Path()
 
     petals.forEach { p ->
@@ -292,17 +335,17 @@ private fun DrawScope.drawBlossomParkFlowers(
         }.coerceIn(0f, 1f)
 
         val petalColor = if (p.colorIndex % 3 == 0) accentPrimary else accentSecondary
-        val alpha = (0.48f * env * energy * (1f + linePulse * 0.2f)).coerceIn(0f, 0.85f)
+        val alpha = (0.50f * env * energy * (1f + linePulse * 0.2f)).coerceIn(0f, 0.88f)
 
         val tiltDeg = sin(t * p.tumbleFreq + p.phaseOffset * 9f) * 38f
         val flutterScaleY = 0.55f + 0.45f * cos(t * p.tumbleFreq * 0.8f + p.phaseOffset * 5f)
-        val rx = p.size * 0.5f
-        val ry = p.size * 0.34f
+        val rx = p.size * 0.52f
+        val ry = p.size * 0.36f
 
         petalPath.reset()
         petalPath.moveTo(0f, -ry)
-        petalPath.cubicTo(rx * 1.1f, -ry * 0.5f, rx * 0.9f, ry * 0.9f, 0f, ry)
-        petalPath.cubicTo(-rx * 0.9f, ry * 0.9f, -rx * 1.1f, -ry * 0.5f, 0f, -ry)
+        petalPath.cubicTo(rx * 1.15f, -ry * 0.5f, rx * 0.9f, ry * 0.9f, 0f, ry)
+        petalPath.cubicTo(-rx * 0.9f, ry * 0.9f, -rx * 1.15f, -ry * 0.5f, 0f, -ry)
         petalPath.close()
 
         rotate(degrees = tiltDeg, pivot = Offset(px, py)) {
@@ -312,34 +355,39 @@ private fun DrawScope.drawBlossomParkFlowers(
                     path = petalPath,
                     color = petalColor.copy(alpha = alpha)
                 )
+                drawPath(
+                    path = petalPath,
+                    color = Color.White.copy(alpha = (alpha * 0.28f).coerceIn(0f, 1f)),
+                    style = Stroke(width = 0.8f)
+                )
             }
         }
     }
 
-    // Warm Firefly Orbs with smooth radial glow
-    val fireflyCount = 12
+    val fireflyCount = 14
     for (f in 0 until fireflyCount) {
         val p = f * 1.37f
-        val fx = w * (0.15f + 0.70f * ((f * 0.29f) % 1f)) + sin(t * 0.45f + p) * 55f
-        val fy = h * (0.35f + 0.50f * ((f * 0.41f) % 1f)) + cos(t * 0.38f + p) * 42f
+        val fx = w * (0.12f + 0.76f * ((f * 0.29f) % 1f)) + sin(t * 0.45f + p) * 55f
+        val fy = h * (0.30f + 0.56f * ((f * 0.41f) % 1f)) + cos(t * 0.38f + p) * 42f
         val glow = (sin(t * 1.8f + p) + 1f) * 0.5f * energy
 
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
-                    accentPrimary.copy(alpha = (0.28f * glow * pulse).coerceIn(0f, 1f)),
+                    accentPrimary.copy(alpha = (0.34f * glow * pulse).coerceIn(0f, 1f)),
+                    accentSecondary.copy(alpha = (0.12f * glow).coerceIn(0f, 1f)),
                     Color.Transparent
                 ),
                 center = Offset(fx, fy),
-                radius = 18f * pulse
+                radius = 22f * pulse
             ),
-            radius = 18f * pulse,
+            radius = 22f * pulse,
             center = Offset(fx, fy),
             blendMode = BlendMode.Screen
         )
         drawCircle(
-            color = accentSecondary.copy(alpha = (0.78f * glow).coerceIn(0f, 1f)),
-            radius = 3.2f,
+            color = Color.White.copy(alpha = (0.85f * glow).coerceIn(0f, 1f)),
+            radius = 2.8f,
             center = Offset(fx, fy)
         )
     }
@@ -354,18 +402,34 @@ private fun DrawScope.drawSunsetPastelBreeze(
     accentPrimary: Color,
     accentSecondary: Color
 ) {
-    val bokehCount = 14
+    // Diffused golden-pastel horizon solar glow
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                accentPrimary.copy(alpha = (0.24f * pulse * energy).coerceIn(0f, 1f)),
+                accentSecondary.copy(alpha = (0.12f * energy).coerceIn(0f, 1f)),
+                Color.Transparent
+            ),
+            center = Offset(w * 0.5f, h * 0.76f),
+            radius = w * 0.72f
+        ),
+        radius = w * 0.72f,
+        center = Offset(w * 0.5f, h * 0.76f),
+        blendMode = BlendMode.Screen
+    )
+
+    val bokehCount = 16
     for (b in 0 until bokehCount) {
-        val bx = w * (0.10f + 0.80f * ((b * 0.37f) % 1f)) + cos(t * 0.22f + b) * 28f
-        val by = h * (0.12f + 0.72f * ((b * 0.23f) % 1f)) + sin(t * 0.28f + b) * 38f
-        val radius = 28f + (b % 5) * 18f
-        val alpha = ((0.10f + 0.12f * ((sin(t * 0.8f + b) + 1f) * 0.5f)) * pulse * energy).coerceIn(0f, 0.45f)
+        val bx = w * (0.08f + 0.84f * ((b * 0.37f) % 1f)) + cos(t * 0.22f + b) * 30f
+        val by = h * (0.12f + 0.72f * ((b * 0.23f) % 1f)) + sin(t * 0.28f + b) * 40f
+        val radius = 32f + (b % 5) * 20f
+        val alpha = ((0.11f + 0.13f * ((sin(t * 0.8f + b) + 1f) * 0.5f)) * pulse * energy).coerceIn(0f, 0.45f)
 
         drawCircle(
             brush = Brush.radialGradient(
                 colors = listOf(
                     accentPrimary.copy(alpha = alpha),
-                    accentSecondary.copy(alpha = alpha * 0.45f),
+                    accentSecondary.copy(alpha = alpha * 0.48f),
                     Color.Transparent
                 ),
                 center = Offset(bx, by),
@@ -377,11 +441,11 @@ private fun DrawScope.drawSunsetPastelBreeze(
         )
     }
 
-    // Smooth quadratic Bezier horizon mist ribbons
-    val segments = 18
+    // Layered luminous mist ribbons near lower horizon
+    val segments = 20
     for (wIdx in 0 until 3) {
-        val yBase = h * (0.74f + wIdx * 0.08f)
-        fun evalY(nx: Float): Float = yBase + sin(nx * 5.2f + t * 0.45f + wIdx * 1.1f) * 18f
+        val yBase = h * (0.74f + wIdx * 0.075f)
+        fun evalY(nx: Float): Float = yBase + sin(nx * 5.2f + t * 0.48f + wIdx * 1.1f) * 18f
 
         val path = Path()
         var px = 0f
@@ -397,10 +461,17 @@ private fun DrawScope.drawSunsetPastelBreeze(
         }
         path.lineTo(w, py)
 
+        val ribbonColor = if (wIdx % 2 == 0) accentPrimary else accentSecondary
         drawPath(
             path = path,
-            color = accentPrimary.copy(alpha = (0.18f * energy).coerceIn(0f, 1f)),
-            style = Stroke(width = 3.2f, cap = StrokeCap.Round)
+            color = ribbonColor.copy(alpha = (0.12f * energy).coerceIn(0f, 1f)),
+            style = Stroke(width = 10f, cap = StrokeCap.Round),
+            blendMode = BlendMode.Screen
+        )
+        drawPath(
+            path = path,
+            color = ribbonColor.copy(alpha = (0.24f * energy).coerceIn(0f, 1f)),
+            style = Stroke(width = 2.8f, cap = StrokeCap.Round)
         )
     }
 }
@@ -414,59 +485,77 @@ private fun DrawScope.drawRetroVinylDream(
     accentPrimary: Color,
     accentSecondary: Color
 ) {
-    val cx = w * 0.5f
-    val cy = h * 0.38f
-
-    val ringCount = 8
-    for (r in 1..ringCount) {
-        val radius = (r * 22f) * pulse
-        val ringAlpha = (if (r % 2 == 0) 0.20f else 0.10f) * energy
-
-        drawCircle(
-            color = accentPrimary.copy(alpha = ringAlpha.coerceIn(0f, 1f)),
-            radius = radius,
-            center = Offset(cx, cy),
-            style = Stroke(width = 1.6f)
-        )
-    }
-
-    // Rotating vinyl specular light reflection sweep
-    val sheenAngle = (t * 28f) % 360f
-    drawArc(
-        color = accentSecondary.copy(alpha = (0.24f * energy).coerceIn(0f, 1f)),
-        startAngle = sheenAngle,
-        sweepAngle = 42f,
-        useCenter = false,
-        topLeft = Offset(cx - 140f, cy - 140f),
-        size = androidx.compose.ui.geometry.Size(280f, 280f),
-        style = Stroke(width = 3.5f, cap = StrokeCap.Round)
+    // Soft warm analog aura anchored low so center lyrics remain crystal-clear (no wireframe rings)
+    val glowCenter = Offset(w * 0.5f, h * 0.72f)
+    drawCircle(
+        brush = Brush.radialGradient(
+            colors = listOf(
+                accentPrimary.copy(alpha = (0.18f * pulse * energy).coerceIn(0f, 1f)),
+                accentSecondary.copy(alpha = (0.09f * energy).coerceIn(0f, 1f)),
+                Color.Transparent
+            ),
+            center = glowCenter,
+            radius = w * 0.62f
+        ),
+        radius = w * 0.62f,
+        center = glowCenter,
+        blendMode = BlendMode.Screen
     )
 
-    // Continuous rising musical stardust
-    val noteCount = 9
+    // Delicate corner light-leak specular arcs well clear of center lyrics
+    val sheenAngle = (t * 18f) % 360f
+    drawArc(
+        brush = Brush.sweepGradient(
+            colors = listOf(Color.Transparent, accentSecondary.copy(alpha = (0.18f * energy).coerceIn(0f, 1f)), Color.Transparent),
+            center = Offset(w * 0.5f, h * 0.96f)
+        ),
+        startAngle = 195f + sin(sheenAngle * 0.04f) * 14f,
+        sweepAngle = 55f,
+        useCenter = false,
+        topLeft = Offset(w * 0.12f, h * 0.68f),
+        size = androidx.compose.ui.geometry.Size(w * 0.76f, h * 0.56f),
+        style = Stroke(width = 2.4f, cap = StrokeCap.Round),
+        blendMode = BlendMode.Screen
+    )
+
+    // Continuous rising golden/album-tinted musical stardust glints
+    val noteCount = 14
     for (n in 0 until noteCount) {
-        val progress = (t * 0.08f + n.toFloat() / noteCount) % 1f
-        val nx = w * (0.15f + 0.70f * ((n * 0.37f) % 1f)) + sin(t * 0.9f + n) * 28f
-        val ny = h * 0.85f - progress * (h * 0.68f)
+        val progress = (t * 0.075f + n.toFloat() / noteCount) % 1f
+        val nx = w * (0.10f + 0.80f * ((n * 0.37f) % 1f)) + sin(t * 0.85f + n) * 26f
+        val ny = h * 0.88f - progress * (h * 0.74f)
         val env = sin(progress * PI.toFloat()).coerceIn(0f, 1f)
-        val alpha = (0.65f * env * energy).coerceIn(0f, 0.9f)
+        val alpha = (0.68f * env * energy).coerceIn(0f, 0.9f)
+        val glintColor = if (n % 2 == 0) accentPrimary else accentSecondary
 
         drawCircle(
-            color = accentPrimary.copy(alpha = alpha),
-            radius = 2.8f,
+            brush = Brush.radialGradient(
+                colors = listOf(glintColor.copy(alpha = alpha * 0.5f), Color.Transparent),
+                center = Offset(nx, ny),
+                radius = 12f
+            ),
+            radius = 12f,
+            center = Offset(nx, ny),
+            blendMode = BlendMode.Screen
+        )
+        drawCircle(
+            color = Color.White.copy(alpha = alpha),
+            radius = 2.4f,
             center = Offset(nx, ny)
         )
         drawLine(
-            color = accentPrimary.copy(alpha = alpha * 0.7f),
-            start = Offset(nx - 7f, ny),
-            end = Offset(nx + 7f, ny),
-            strokeWidth = 1f
+            color = glintColor.copy(alpha = alpha * 0.75f),
+            start = Offset(nx - 6.5f, ny),
+            end = Offset(nx + 6.5f, ny),
+            strokeWidth = 1.0f,
+            cap = StrokeCap.Round
         )
         drawLine(
-            color = accentPrimary.copy(alpha = alpha * 0.7f),
-            start = Offset(nx, ny - 7f),
-            end = Offset(nx, ny + 7f),
-            strokeWidth = 1f
+            color = glintColor.copy(alpha = alpha * 0.75f),
+            start = Offset(nx, ny - 6.5f),
+            end = Offset(nx, ny + 6.5f),
+            strokeWidth = 1.0f,
+            cap = StrokeCap.Round
         )
     }
 }
@@ -480,21 +569,38 @@ private fun DrawScope.drawNeonCyberArena(
     accentPrimary: Color,
     accentSecondary: Color
 ) {
-    val horizonY = h * 0.58f
+    val horizonY = h * 0.62f
     val gridLines = 11
 
-    // Smoothly receding horizontal grid lines toward viewer
+    // Glowing synth horizon mist
+    drawRect(
+        brush = Brush.verticalGradient(
+            colors = listOf(
+                Color.Transparent,
+                accentPrimary.copy(alpha = (0.16f * pulse * energy).coerceIn(0f, 1f)),
+                accentSecondary.copy(alpha = (0.10f * energy).coerceIn(0f, 1f)),
+                Color.Transparent
+            ),
+            startY = horizonY - h * 0.08f,
+            endY = horizonY + h * 0.14f
+        ),
+        blendMode = BlendMode.Screen
+    )
+
+    // Smoothly receding horizontal grid lines flowing toward viewer
     val scrollOffset = (t * 0.38f) % 1f
     for (i in 0 until gridLines) {
         val fraction = ((i.toFloat() / gridLines) + scrollOffset) % 1f
         val y = horizonY + (h - horizonY) * (fraction * fraction)
-        val lineAlpha = (sin(fraction * PI.toFloat()) * 0.32f * pulse * energy).coerceIn(0f, 0.8f)
+        val lineAlpha = (sin(fraction * PI.toFloat()) * 0.36f * pulse * energy).coerceIn(0f, 0.8f)
 
         drawLine(
-            color = accentPrimary.copy(alpha = lineAlpha),
+            brush = Brush.horizontalGradient(
+                listOf(Color.Transparent, accentPrimary.copy(alpha = lineAlpha), accentSecondary.copy(alpha = lineAlpha), Color.Transparent)
+            ),
             start = Offset(0f, y),
             end = Offset(w, y),
-            strokeWidth = 1.2f + fraction * 1.6f
+            strokeWidth = 1.3f + fraction * 1.7f
         )
     }
 
@@ -503,36 +609,64 @@ private fun DrawScope.drawNeonCyberArena(
     for (r in 0..rayCount) {
         val targetX = (w / rayCount) * r
         drawLine(
-            color = accentSecondary.copy(alpha = (0.22f * pulse * energy).coerceIn(0f, 1f)),
+            brush = Brush.verticalGradient(
+                colors = listOf(Color.Transparent, accentSecondary.copy(alpha = (0.26f * pulse * energy).coerceIn(0f, 1f))),
+                startY = horizonY,
+                endY = h
+            ),
             start = Offset(vanishingX, horizonY),
             end = Offset(targetX, h),
             strokeWidth = 1.5f
         )
     }
 
-    // Sweeping Volumetric Laser Beams
+    // Sweeping Volumetric Dual-Pass Laser Beams
     val sweepAngle = sin(t * 1.15f) * (w * 0.25f)
     drawLine(
         brush = Brush.linearGradient(
-            colors = listOf(accentPrimary.copy(alpha = (0.62f * pulse * energy).coerceIn(0f, 1f)), Color.Transparent),
+            colors = listOf(accentPrimary.copy(alpha = (0.26f * pulse * energy).coerceIn(0f, 1f)), Color.Transparent),
             start = Offset(w * 0.1f, 0f),
             end = Offset(w * 0.5f + sweepAngle, horizonY)
         ),
         start = Offset(w * 0.1f, 0f),
         end = Offset(w * 0.5f + sweepAngle, horizonY),
-        strokeWidth = 3f,
+        strokeWidth = 10f,
+        cap = StrokeCap.Round,
+        blendMode = BlendMode.Screen
+    )
+    drawLine(
+        brush = Brush.linearGradient(
+            colors = listOf(Color.White.copy(alpha = (0.55f * pulse * energy).coerceIn(0f, 1f)), accentPrimary.copy(alpha = (0.4f * energy).coerceIn(0f, 1f)), Color.Transparent),
+            start = Offset(w * 0.1f, 0f),
+            end = Offset(w * 0.5f + sweepAngle, horizonY)
+        ),
+        start = Offset(w * 0.1f, 0f),
+        end = Offset(w * 0.5f + sweepAngle, horizonY),
+        strokeWidth = 2.4f,
         cap = StrokeCap.Round
     )
 
     drawLine(
         brush = Brush.linearGradient(
-            colors = listOf(accentSecondary.copy(alpha = (0.62f * pulse * energy).coerceIn(0f, 1f)), Color.Transparent),
+            colors = listOf(accentSecondary.copy(alpha = (0.26f * pulse * energy).coerceIn(0f, 1f)), Color.Transparent),
             start = Offset(w * 0.9f, 0f),
             end = Offset(w * 0.5f - sweepAngle, horizonY)
         ),
         start = Offset(w * 0.9f, 0f),
         end = Offset(w * 0.5f - sweepAngle, horizonY),
-        strokeWidth = 3f,
+        strokeWidth = 10f,
+        cap = StrokeCap.Round,
+        blendMode = BlendMode.Screen
+    )
+    drawLine(
+        brush = Brush.linearGradient(
+            colors = listOf(Color.White.copy(alpha = (0.55f * pulse * energy).coerceIn(0f, 1f)), accentSecondary.copy(alpha = (0.4f * energy).coerceIn(0f, 1f)), Color.Transparent),
+            start = Offset(w * 0.9f, 0f),
+            end = Offset(w * 0.5f - sweepAngle, horizonY)
+        ),
+        start = Offset(w * 0.9f, 0f),
+        end = Offset(w * 0.5f - sweepAngle, horizonY),
+        strokeWidth = 2.4f,
         cap = StrokeCap.Round
     )
 }

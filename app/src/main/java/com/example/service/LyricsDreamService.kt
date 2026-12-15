@@ -29,8 +29,6 @@ import com.example.data.Repository
 import com.example.ui.screens.FullscreenAodScreen
 import com.example.ui.theme.LYRICS_THEMES
 import com.example.ui.theme.LyricsFontSpecs
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
 
 /**
  * Native Android DreamService (System Screensaver / Ambient Display Service) that integrates
@@ -59,7 +57,7 @@ class LyricsDreamService : DreamService() {
 
         val dao = LyricsDatabase.getDatabase(applicationContext).lyricsDao()
         val repository = Repository(dao)
-        val initialSettings = runBlocking { repository.userSettingsFlow.first() }
+        val initialSettings = SessionStateStorage.loadAodQuickSettings(applicationContext)
 
         val owner = MyLifecycleOwner()
         owner.performRestore(null)
@@ -75,6 +73,7 @@ class LyricsDreamService : DreamService() {
 
             setContent {
                 val settings by repository.userSettingsFlow.collectAsState(initial = initialSettings)
+                val isProActive by MediaStateHolder.isPremiumActive.collectAsState()
                 val isBatterySaverOn by SystemAodSyncManager.batterySaverActiveFlow.collectAsState()
                 val lyrics by MediaStateHolder.lyrics.collectAsState()
                 val progress by MediaStateHolder.playbackProgress.collectAsState()
@@ -84,17 +83,47 @@ class LyricsDreamService : DreamService() {
                 val customFontFamily = remember(settings.selectedFont) {
                     LyricsFontSpecs.getFontFamily(settings.selectedFont)
                 }
+                val effectiveThemeName = if (isProActive || com.example.firebase.PremiumCatalog.isThemeFree(settings.selectedTheme)) {
+                    settings.selectedTheme
+                } else {
+                    "Obsidian Cyber"
+                }
+                val effectiveAodStyle = if (isProActive || com.example.firebase.PremiumCatalog.isAodClockFree(settings.aodStyle)) {
+                    settings.aodStyle
+                } else {
+                    "Pixel Minimal"
+                }
+                val effectiveAodEffect = if (isProActive || com.example.firebase.PremiumCatalog.isAodEffectFree(settings.aodBackgroundEffect)) {
+                    settings.aodBackgroundEffect
+                } else {
+                    "Sync with In-App"
+                }
+                val effectiveScreenSaver = if (isProActive || com.example.firebase.PremiumCatalog.isVisualizerFree(settings.screenSaver)) {
+                    settings.screenSaver
+                } else {
+                    "Neon Audio Waveform"
+                }
                 val currentTheme = com.example.ui.theme.AlbumArtThemeManager.rememberAnimatedDynamicTheme(
-                    selectedThemeName = settings.selectedTheme,
+                    selectedThemeName = effectiveThemeName,
                     isDynamicTheme = settings.isDynamicTheme
                 )
 
+                val ambientLux by SystemAodSyncManager.currentAmbientLuxFlow.collectAsState()
+                val ambientLuxTier = SystemAodSyncManager.ambientLuxTier(ambientLux)
+
                 // Brightness & Power State Synchronization
-                val resolvedBrightness = remember(settings.aodBrightnessMode, settings.aodManualBrightness) {
+                val resolvedBrightness = remember(settings.aodBrightnessMode, settings.aodManualBrightness, ambientLuxTier) {
                     SystemAodSyncManager.resolveAodBrightness(this@LyricsDreamService, settings)
                 }
 
-                LaunchedEffect(settings.aodBrightnessMode, settings.aodManualBrightness, isBatterySaverOn, settings.aodRespectBatterySaver, settings.aodRespectSystemAod) {
+                LaunchedEffect(
+                    settings.aodBrightnessMode,
+                    settings.aodManualBrightness,
+                    isBatterySaverOn,
+                    settings.aodRespectBatterySaver,
+                    settings.aodRespectSystemAod,
+                    ambientLuxTier
+                ) {
                     val decision = SystemAodSyncManager.shouldAodLaunch(this@LyricsDreamService, settings)
                     if (!decision.canLaunch) {
                         finish()
@@ -106,7 +135,7 @@ class LyricsDreamService : DreamService() {
                 Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
                     FullscreenAodScreen(
                         theme = currentTheme,
-                        aodStyle = settings.aodStyle,
+                        aodStyle = effectiveAodStyle,
                         title = currentTitle,
                         artist = currentArtist,
                         progress = progress,
@@ -119,12 +148,16 @@ class LyricsDreamService : DreamService() {
                         displayStyle = settings.lyricsDisplayStyle.ifEmpty { settings.displayStyle },
                         alignment = settings.aodLyricsAlignment,
                         lineMode = settings.aodLyricsLineMode,
-                        backgroundEffect = settings.aodBackgroundEffect,
+                        backgroundEffect = effectiveAodEffect,
+                        aodEffectsEnabled = settings.aodEffectsEnabled,
+                        oledPowerSaverEnabled = settings.aodOledPowerSaver,
+                        screenSaver = effectiveScreenSaver,
                         brightnessFloat = resolvedBrightness,
                         brightnessMode = settings.aodBrightnessMode,
                         isAllCaps = settings.isAllCapsLyrics,
                         showTranslationInAod = settings.showTranslationInAod,
-                        showMeaningInAod = settings.showMeaningInAod
+                        showMeaningInAod = settings.showMeaningInAod,
+                        isDynamicTheme = settings.isDynamicTheme
                     )
                 }
             }
@@ -148,7 +181,12 @@ class LyricsDreamService : DreamService() {
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         AodLockscreenManager.setDreamServiceActive(false)
-        lifecycleOwner?.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        lifecycleOwner?.let { owner ->
+            owner.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+            owner.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+            owner.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+            owner.clear()
+        }
         lifecycleOwner = null
     }
 }
@@ -184,15 +222,8 @@ object AodLockscreenManager {
             val appCtx = context.applicationContext
             SystemAodSyncManager.init(appCtx)
 
-            // System AOD and Battery Saver synchronization check:
-            // If battery saver is on or if system AOD is disabled in Android device settings, respect it!
-            val dao = com.example.data.LyricsDatabase.getDatabase(appCtx).lyricsDao()
-            val repository = com.example.data.Repository(dao)
-            val settings = try {
-                runBlocking { repository.userSettingsFlow.first() }
-            } catch (_: Exception) {
-                com.example.data.UserSettingsEntity()
-            }
+            // System AOD and Battery Saver synchronization check (lock-free cached read on BroadcastReceiver main thread):
+            val settings = SessionStateStorage.loadAodQuickSettings(appCtx)
 
             val decision = SystemAodSyncManager.shouldAodLaunch(appCtx, settings)
             if (!decision.canLaunch) {
@@ -288,19 +319,19 @@ object AodLockscreenManager {
     fun requestIgnoreBatteryOptimizations(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             try {
-                val intent = Intent(
-                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    android.net.Uri.parse("package:${context.packageName}")
-                ).apply {
+                val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(intent)
             } catch (_: Exception) {
                 try {
-                    val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                    val appSettings = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:${context.packageName}")
+                    ).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
-                    context.startActivity(fallback)
+                    context.startActivity(appSettings)
                 } catch (_: Exception) {
                 }
             }

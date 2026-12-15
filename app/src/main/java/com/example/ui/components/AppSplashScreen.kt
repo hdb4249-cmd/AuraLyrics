@@ -13,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -30,7 +31,7 @@ fun AppSplashScreen(
     var isDismissed by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        delay(2000)
+        delay(1400)
         if (!isDismissed) {
             isDismissed = true
             onSplashFinished()
@@ -57,28 +58,32 @@ fun AppSplashScreen(
                     isDismissed = true
                     onSplashFinished()
                 }
-            },
+            }
+            .testTag("app_splash_screen"),
         contentAlignment = Alignment.Center
     ) {
         AnimatedAppLogo(
-            modifier = Modifier.padding(24.dp),
+            modifier = Modifier
+                .statusBarsPadding()
+                .padding(24.dp),
             onAnimationComplete = {
                 // Main sequence completed
             }
         )
 
-        // Subtle skip hint at bottom exactly matching reference video
+        // Subtle skip hint safely above system navigation bars
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 36.dp)
-                .alpha(0.60f)
+                .navigationBarsPadding()
+                .padding(bottom = 24.dp)
+                .alpha(0.65f)
         ) {
             Text(
                 text = "Tap anywhere to skip • AuraLyrics",
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
-                color = Color.White.copy(alpha = 0.7f),
+                color = Color.White.copy(alpha = 0.75f),
                 letterSpacing = 0.5.sp
             )
         }

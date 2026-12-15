@@ -1,18 +1,18 @@
-# Privacy Policy & API Data Disclosures — Lyrics Sync
+# Privacy Policy & API Data Disclosures — AuraLyrics
 
-**Last Updated:** October 20, 2026  
-**Application:** Lyrics Sync (Floating Overlay, OLED AOD & Real-Time Lyrics)  
+**Last Updated:** December 2026  
+**Application:** AuraLyrics (Floating Overlay, OLED AOD & Real-Time Lyrics)  
 **Package:** `com.aistudio.lyricssync.pqkxrv`
 
 ---
 
 ## 1. Overview & Commitment to Privacy
 
-Lyrics Sync is designed from the ground up with a **privacy-first, local-execution architecture**. We believe you should enjoy real-time, synchronized lyrics, floating overlay controls, and always-on display karaoke without sacrificing your personal privacy.
+AuraLyrics is designed with a **privacy-first architecture**. Core lyrics synchronization, local caching, and Always-On Display features work without creating an account.
 
-- **We do not require user accounts, registration, or logins.**
-- **We do not collect, store, or sell any personal information, device identifiers, advertising IDs, or location data.**
-- **We do not track browsing history, phone calls, contacts, or messages.**
+- **Optional Account Sign-In:** If you choose to sign in using **Google, Microsoft, or Facebook** (via Firebase Authentication) to check or sync your Premium entitlement status in Cloud Firestore, we store only your Firebase User ID, display name, email address, sign-in provider, and entitlement tier (`free` / `pro` / `lifetime`).
+- **On-Device Sensor Processing:** Motion and ambient light sensors used for AOD OLED Power Saver and adaptive dimming run strictly in local device memory and are never transmitted off-device.
+- **We do not sell personal data or collect advertising IDs, GPS locations, contacts, or personal messages.**
 
 ---
 
@@ -59,10 +59,15 @@ When querying for lyrics or album artwork, Lyrics Sync transmits **strictly the 
    - **Data Shared:** Track title, artist name.
    - **Timecode Synthesis:** Plain lyrics are proportionally distributed across the song's duration in local device memory.
 
-6. **Apple iTunes Search API (Metadata & Album Art)**
-   - **Role:** Store metadata provider used to verify official track durations and fetch high-resolution (600x600) album cover artwork.
-   - **Method:** Public Apple iTunes Search API (`https://itunes.apple.com/search`).
-   - **Data Shared:** Song title, artist name.
+6. **Apple iTunes Search, Deezer & MusicBrainz (Track Metadata & Album Art)**
+   - **Role:** Public music catalog APIs queried in parallel during track synchronization and song identification to verify canonical artist/title spelling, official track durations, and album cover artwork.
+   - **Method:** Public HTTPS metadata endpoints (`itunes.apple.com`, `api.deezer.com`, `musicbrainz.org`).
+   - **Data Shared:** Song title and artist name.
+
+7. **Google Firebase AI Logic (On-Demand Song Identification & Lyrics Alignment)**
+   - **Role:** Used exclusively when the user taps the **Identify Song** microphone button to identify nearby playing music, estimate the live playback timestamp, and align missing multi-script lyrics.
+   - **Security:** Requests are protected by Firebase App Check attestation and transmitted over encrypted TLS.
+   - **Data Shared:** Brief (~5 second) transient WAV audio clip during active user-initiated song identification, immediately discarded from volatile RAM after processing. Never stored to device disk or used for advertising.
 
 ---
 
@@ -82,11 +87,12 @@ Google Play policies require clear and prominent disclosures for sensitive permi
 - **User Control:** The overlay can be moved, resized, collapsed, locked into ghost mode, or dismissed at any time.
 
 ### C. Microphone / Record Audio (`RECORD_AUDIO` — Optional)
-- **Purpose:** Used solely for the optional ambient song recognition feature, allowing the app to identify music playing through external speakers or in your environment via spectral fingerprinting.
+- **Purpose:** Used solely for the optional on-demand ambient song recognition feature when you tap **Identify Song** to match music playing through external speakers.
 - **Strict Limitations:**
-  - Audio recognition runs **strictly in transient volatile RAM memory**.
-  - Audio is **never recorded to device storage, never saved as an audio file, and never streamed or uploaded to any server**.
-  - Microphone access is completely optional; manual searching and live MediaSession listening function fully without microphone permission.
+  - Recording runs only during the ~5-second active recognition window in transient volatile RAM memory.
+  - The short audio buffer is transmitted strictly on-demand over encrypted TLS to Google Firebase AI Logic (protected by Firebase App Check) solely to determine song identity and playback offset, and is immediately discarded.
+  - Audio is **never saved to device storage** and **never used for tracking or advertising**.
+  - Microphone access is completely optional; manual search and live `MediaSession` listening function fully without microphone permission.
 
 ---
 

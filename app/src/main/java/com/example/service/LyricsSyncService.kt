@@ -19,7 +19,6 @@ class LyricsSyncService private constructor(private val context: Context) {
 
     companion object {
         private const val TAG = "LyricsSyncService"
-        private const val TICK_INTERVAL_MS = 25L // ~40 updates per second for fluid active line highlight
 
         @Volatile
         private var instance: LyricsSyncService? = null
@@ -34,11 +33,10 @@ class LyricsSyncService private constructor(private val context: Context) {
     private val exceptionHandler = CoroutineExceptionHandler { _, t ->
         Log.w(TAG, "Handled error in LyricsSyncService: ${t.message}")
     }
-    private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob() + exceptionHandler)
+    private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob() + exceptionHandler)
     private val database = LyricsDatabase.getDatabase(context)
     val repository = LyricsSyncRepository(database.lyricsDao())
 
-    private var tickerJob: Job? = null
     private var lyricsFetchJob: Job? = null
 
     // Real-time Active Lyric State Flow
@@ -46,7 +44,8 @@ class LyricsSyncService private constructor(private val context: Context) {
     val activeLyricState: StateFlow<ActiveLyricState> = _activeLyricState.asStateFlow()
 
     init {
-        // Observe metadata and progress changes to update mapped active lyrics
+        // Reactively map MediaStateHolder's 30ms interpolated playbackProgress to active lyrics
+        // without spawning a duplicate polling loop.
         serviceScope.launch {
             combine(
                 MediaStateHolder.playbackProgress,
@@ -62,56 +61,12 @@ class LyricsSyncService private constructor(private val context: Context) {
                     durationMs = duration,
                     isPlaying = isPlaying
                 )
-            }.collect { mappedState ->
-                _activeLyricState.value = mappedState
             }
-        }
-
-        // Manage continuous interpolation ticker based on playback state
-        serviceScope.launch {
-            MediaStateHolder.isPlaying.collect { playing ->
-                if (playing) {
-                    startHighPrecisionTicker()
-                } else {
-                    stopTicker()
+                .distinctUntilChanged()
+                .collect { mappedState ->
+                    _activeLyricState.value = mappedState
                 }
-            }
         }
-    }
-
-    /**
-     * Starts continuous high-precision timestamp interpolation ticker while playing.
-     */
-    private fun startHighPrecisionTicker() {
-        tickerJob?.cancel()
-        tickerJob = serviceScope.launch(Dispatchers.Default) {
-            while (isActive) {
-                val isPlaying = MediaStateHolder.isPlaying.value
-                if (!isPlaying) break
-
-                val duration = MediaStateHolder.duration.value
-                val baseProgress = MediaStateHolder.playbackProgress.value
-                val lyricsList = MediaStateHolder.lyrics.value
-                val offset = MediaStateHolder.lyricsOffset.value
-
-                // Compute mapped state for current interpolated timestamp
-                val state = repository.mapTimestampToActiveLyric(
-                    timestampMs = baseProgress,
-                    lyricsList = lyricsList,
-                    syncOffsetMs = offset,
-                    durationMs = duration,
-                    isPlaying = true
-                )
-
-                _activeLyricState.value = state
-                delay(TICK_INTERVAL_MS)
-            }
-        }
-    }
-
-    private fun stopTicker() {
-        tickerJob?.cancel()
-        tickerJob = null
     }
 
     /**
@@ -169,7 +124,6 @@ class LyricsSyncService private constructor(private val context: Context) {
      * Closes resources and coroutine scopes.
      */
     fun destroy() {
-        tickerJob?.cancel()
         lyricsFetchJob?.cancel()
         serviceScope.cancel()
     }

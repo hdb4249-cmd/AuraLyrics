@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -45,14 +46,14 @@ class MainActivity : ComponentActivity() {
       val album = intent.getStringExtra("album")
         ?: intent.getStringExtra("com.spotify.music.extra.ALBUM_NAME")
         ?: ""
-      val duration = intent.getLongExtra("duration", 180000L)
+      val duration = intent.getLongExtra("duration", 0L)
       val position = intent.getLongExtra("position", 0L)
       val isPlaying = intent.getBooleanExtra("playing", intent.getBooleanExtra("isPlaying", true))
 
-      if (track.isNotEmpty()) {
+      if (track.isNotEmpty() && (!MediaStateHolder.isExternalAudioSessionActive() || isPlaying)) {
         MediaStateHolder.updateFromNotification(
           title = track,
-          artist = if (artist.isBlank()) "Music Player" else artist,
+          artist = artist.trim(),
           album = album,
           position = position,
           isPlaying = isPlaying,
@@ -64,8 +65,16 @@ class MainActivity : ComponentActivity() {
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    com.example.security.CodeIntegrityShield.verifyIntegrity(this)
-    enableEdgeToEdge()
+    enableEdgeToEdge(
+      statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+      navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+    )
+
+    val launchIntent = intent
+    // Configure Firebase App Check synchronously before any ViewModel or Firestore call runs
+    try {
+      com.example.firebase.configureAppCheck(applicationContext, launchIntent)
+    } catch (_: Throwable) {}
 
     setContent {
       MyApplicationTheme {
@@ -86,9 +95,16 @@ class MainActivity : ComponentActivity() {
       }
     }
 
-    lifecycleScope.launch(Dispatchers.Default) {
+    window.decorView.post {
       try {
+        viewModel
         registerMediaReceiver()
+      } catch (_: Throwable) {}
+    }
+
+    lifecycleScope.launch(Dispatchers.IO) {
+      try {
+        com.example.security.CodeIntegrityShield.verifyIntegrity(applicationContext)
         com.example.service.SystemAodSyncManager.init(applicationContext)
         com.example.service.MediaNotificationListener.ensureConnectedAndRefresh(applicationContext)
       } catch (_: Throwable) {}
@@ -140,6 +156,11 @@ class MainActivity : ComponentActivity() {
     } catch (e: Exception) {
       // Ignored if security restricts
     }
+  }
+
+  override fun onStop() {
+    super.onStop()
+    com.example.service.SessionStateStorage.flushSnapshotAsync()
   }
 
   override fun onDestroy() {

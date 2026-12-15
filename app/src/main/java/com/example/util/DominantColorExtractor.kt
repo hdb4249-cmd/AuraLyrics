@@ -60,13 +60,24 @@ object DominantColorExtractor {
      * washes in this darker shade while preserving high-contrast readability for text/controls.
      */
     suspend fun extractFromBitmap(bitmap: Bitmap): DynamicAlbumPalette = withContext(Dispatchers.Default) {
+        var softwareBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
         try {
-            if (bitmap.isRecycled) return@withContext defaultPalette
-            scaledBitmap = if (bitmap.width > 120 || bitmap.height > 120) {
-                Bitmap.createScaledBitmap(bitmap, 120, 120, false)
+            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+                return@withContext defaultPalette
+            }
+            val workSource = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                bitmap.config == Bitmap.Config.HARDWARE
+            ) {
+                bitmap.copy(Bitmap.Config.ARGB_8888, false)?.also { softwareBitmap = it }
+                    ?: return@withContext defaultPalette
             } else {
                 bitmap
+            }
+            scaledBitmap = if (workSource.width > 120 || workSource.height > 120) {
+                Bitmap.createScaledBitmap(workSource, 120, 120, false)
+            } else {
+                workSource
             }
 
             val palette = Palette.from(scaledBitmap).generate()
@@ -153,6 +164,17 @@ object DominantColorExtractor {
             )
         } catch (t: Throwable) {
             defaultPalette
+        } finally {
+            val softwareBmpToRecycle = softwareBitmap
+            val scaledBmpToRecycle = scaledBitmap
+            try {
+                if (scaledBmpToRecycle != null && scaledBmpToRecycle !== bitmap && scaledBmpToRecycle !== softwareBmpToRecycle && !scaledBmpToRecycle.isRecycled) {
+                    scaledBmpToRecycle.recycle()
+                }
+                if (softwareBmpToRecycle != null && softwareBmpToRecycle !== bitmap && !softwareBmpToRecycle.isRecycled) {
+                    softwareBmpToRecycle.recycle()
+                }
+            } catch (_: Throwable) {}
         }
     }
 

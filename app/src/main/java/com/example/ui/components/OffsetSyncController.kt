@@ -143,93 +143,105 @@ fun OffsetSyncController(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Main Stepper Controls (+/- 50ms, +/- 100ms, +/- 500ms)
-            Row(
+            // Main Stepper Controls (+/- 50ms, +/- 100ms, +/- 500ms) split cleanly into two rows + Reset
+            val resetActiveFg = if (0.299f * statusColor.red + 0.587f * statusColor.green + 0.114f * statusColor.blue > 0.52f) Color.Black else Color.White
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val resetActiveFg = if (0.299f * statusColor.red + 0.587f * statusColor.green + 0.114f * statusColor.blue > 0.52f) Color.Black else Color.White
-                // Negative (Advance Lyrics) buttons
-                FilledTonalButton(
-                    onClick = { onOffsetChanged(currentOffsetMs - 500L) },
-                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 36.dp),
-                    shape = RoundedCornerShape(8.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("-500", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    FilledTonalButton(
+                        onClick = { onOffsetChanged(currentOffsetMs - 500L) },
+                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("-500 ms", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onOffsetChanged(currentOffsetMs - 100L) },
+                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("-100 ms", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onOffsetChanged(currentOffsetMs - 50L) },
+                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("-50 ms", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
                 }
 
-                FilledTonalButton(
-                    onClick = { onOffsetChanged(currentOffsetMs - 100L) },
-                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 36.dp),
-                    shape = RoundedCornerShape(8.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("-100", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    FilledTonalButton(
+                        onClick = { onOffsetChanged(currentOffsetMs + 50L) },
+                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("+50 ms", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onOffsetChanged(currentOffsetMs + 100L) },
+                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("+100 ms", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onOffsetChanged(currentOffsetMs + 500L) },
+                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("+500 ms", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                    }
                 }
 
-                FilledTonalButton(
-                    onClick = { onOffsetChanged(currentOffsetMs - 50L) },
-                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 36.dp),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text("-50", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
-                }
-
-                // Reset Button
-                Button(
-                    onClick = { onOffsetChanged(0L) },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (currentOffsetMs == 0L) statusColor.copy(alpha = 0.2f) else statusColor
-                    ),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 36.dp),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text(
-                        text = "Reset",
-                        fontSize = 10.sp,
-                        color = if (currentOffsetMs == 0L) statusColor else resetActiveFg,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-
-                // Positive (Delay Lyrics) buttons
-                FilledTonalButton(
-                    onClick = { onOffsetChanged(currentOffsetMs + 50L) },
-                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 36.dp),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text("+50", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
-                }
-
-                FilledTonalButton(
-                    onClick = { onOffsetChanged(currentOffsetMs + 100L) },
-                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 36.dp),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text("+100", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
-                }
-
-                FilledTonalButton(
-                    onClick = { onOffsetChanged(currentOffsetMs + 500L) },
-                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White.copy(alpha = 0.08f)),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 36.dp),
-                    shape = RoundedCornerShape(8.dp)
-                ) {
-                    Text("+500", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+                if (currentOffsetMs != 0L) {
+                    Button(
+                        onClick = { onOffsetChanged(0L) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = statusColor,
+                            contentColor = resetActiveFg
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Reset Offset to 0 ms",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
             }
 
@@ -252,7 +264,6 @@ fun OffsetSyncController(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(24.dp)
                         .testTag("offset_sync_slider")
                 )
 
@@ -260,19 +271,20 @@ fun OffsetSyncController(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("-5.0s (Earlier)", fontSize = 9.sp, color = Color.Gray)
-                    Text("0s (Exact)", fontSize = 9.sp, color = Color.Gray)
-                    Text("+5.0s (Later)", fontSize = 9.sp, color = Color.Gray)
+                    Text("-5.0s (Earlier)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
+                    Text("0s (Exact)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
+                    Text("+5.0s (Later)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
                 }
             }
 
             // Real-time Visual Comparison & Tap-to-Sync Helper
-            if (activeLine != null && currentProgressMs > 0L) {
+            if (activeLine != null) {
                 Spacer(modifier = Modifier.height(10.dp))
                 HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
                 Spacer(modifier = Modifier.height(8.dp))
 
                 val compensatedTime = (currentProgressMs + currentOffsetMs).coerceAtLeast(0L)
+                val isExternalMode = MediaStateHolder.isExternalStandaloneMode()
 
                 Row(
                     modifier = Modifier
@@ -285,7 +297,7 @@ fun OffsetSyncController(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "ACTIVE LINE PREVIEW",
+                            text = if (isExternalMode) "EXTERNAL LIVE SYNC PREVIEW" else "ACTIVE LINE PREVIEW",
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = statusColor
@@ -318,21 +330,29 @@ fun OffsetSyncController(
                         }
                     }
 
-                    // Tap on Beat Auto-Sync Calibration Action
+                    // Jump/Snap Action for live alignment
                     OutlinedButton(
                         onClick = {
-                            // Calculate difference between active line's target time and current raw playback progress
-                            val diff = activeLine.timeMs - currentProgressMs
-                            onOffsetChanged(diff.coerceIn(-5000L, 5000L))
+                            if (isExternalMode) {
+                                MediaStateHolder.alignToLineAndPlay(activeLine.timeMs)
+                            } else {
+                                val diff = activeLine.timeMs - currentProgressMs
+                                onOffsetChanged(diff.coerceIn(-15000L, 15000L))
+                            }
                         },
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = statusColor),
                         border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f)),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        modifier = Modifier.heightIn(min = 36.dp)
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.heightIn(min = 44.dp)
                     ) {
-                        Icon(Icons.Default.TouchApp, contentDescription = "Sync to Current Line", modifier = Modifier.size(13.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Snap to Line", fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        Icon(Icons.Default.TouchApp, contentDescription = "Sync to Current Line", modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (isExternalMode) "Play Line" else "Snap to Line",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
                     }
                 }
             }

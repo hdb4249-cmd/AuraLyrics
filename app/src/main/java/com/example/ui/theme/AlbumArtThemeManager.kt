@@ -11,6 +11,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
 import com.example.util.DominantColorExtractor
 import com.example.util.DynamicAlbumPalette
@@ -23,26 +24,66 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Collections
 
 /**
  * Centralized Theme Manager that extracts dominant, vibrant, secondary, and aura mesh colors
  * from the active song's album artwork (Bitmap or URL) or track signature, caches extracted
- * palettes in-memory, and propagates cohesive dynamic theme colors across:
+ * palettes in a bounded LRU cache, and propagates cohesive dynamic theme colors across:
  * - Always-On Display (AOD Preview, Lockscreen Takeover Activity, and Android DreamService)
  * - In-App Lyrics View Panel, Scrolling Lyrics Stage, and Full-Screen Spotify Karaoke Stage
  * - System-wide and In-App Floating Lyrics Overlay HUD
  */
 object AlbumArtThemeManager {
 
+    private const val MAX_PALETTE_CACHE_SIZE = 24
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var extractionJob: Job? = null
     private var urlFetchJob: Job? = null
 
-    private val paletteCache = ConcurrentHashMap<String, DynamicAlbumPalette>()
+    private val paletteCacheLock = Any()
+    private val paletteCache: MutableMap<String, DynamicAlbumPalette> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, DynamicAlbumPalette>(MAX_PALETTE_CACHE_SIZE, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DynamicAlbumPalette>?): Boolean {
+                return size > MAX_PALETTE_CACHE_SIZE
+            }
+        }
+    )
+    private val bitmapCache: MutableMap<String, Bitmap> = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Bitmap>(12, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean {
+                return size > 12
+            }
+        }
+    )
+    @Volatile
     private var lastProcessedSignature: String = ""
+
+    fun clearCaches() {
+        synchronized(paletteCacheLock) {
+            paletteCache.clear()
+            bitmapCache.clear()
+        }
+    }
+
+    fun trimCaches(level: Int) {
+        synchronized(paletteCacheLock) {
+            // 15 = TRIM_MEMORY_RUNNING_CRITICAL (legacy), 80 = TRIM_MEMORY_COMPLETE (legacy)
+            if (level >= 80 || level == 15) {
+                paletteCache.clear()
+                bitmapCache.clear()
+            } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND && paletteCache.size > 6) {
+                val keysToKeep = paletteCache.keys.toList().takeLast(6).toSet()
+                paletteCache.keys.retainAll(keysToKeep)
+                bitmapCache.keys.retainAll(keysToKeep)
+            }
+        }
+    }
+
+    internal fun cacheSizeForTest(): Int = synchronized(paletteCacheLock) { paletteCache.size }
 
     private val _currentPalette = MutableStateFlow(DominantColorExtractor.defaultPalette)
     val currentPalette: StateFlow<DynamicAlbumPalette> = _currentPalette.asStateFlow()
@@ -83,7 +124,7 @@ object AlbumArtThemeManager {
             "bmp_${bitmap.width}x${bitmap.height}_${bitmap.generationId}"
         }
 
-        paletteCache[cacheKey]?.let { cached ->
+        synchronized(paletteCacheLock) { paletteCache[cacheKey] }?.let { cached ->
             applyPalette(cached)
             onPaletteExtracted?.invoke(cached)
             return
@@ -93,7 +134,7 @@ object AlbumArtThemeManager {
         extractionJob = scope.launch {
             try {
                 val palette = DominantColorExtractor.extractFromBitmap(bitmap)
-                paletteCache[cacheKey] = palette
+                synchronized(paletteCacheLock) { paletteCache[cacheKey] = palette }
                 lastProcessedSignature = cacheKey
                 applyPalette(palette)
                 withContext(Dispatchers.Main) {
@@ -118,23 +159,40 @@ object AlbumArtThemeManager {
         title: String,
         artist: String,
         onBitmapLoaded: ((Bitmap) -> Unit)? = null,
-        onPaletteExtracted: ((DynamicAlbumPalette) -> Unit)? = null
+        onPaletteExtracted: ((DynamicAlbumPalette) -> Unit)? = null,
+        onLoadFailed: (() -> Unit)? = null
     ) {
         val cleanUrl = albumArtUrl.trim()
-        if (cleanUrl.isEmpty()) {
+        val isHttpUrl = cleanUrl.startsWith("http://", ignoreCase = true) ||
+            cleanUrl.startsWith("https://", ignoreCase = true)
+        if (cleanUrl.isEmpty() || !isHttpUrl) {
             onTrackMetadataChanged(title, artist, onPaletteExtracted)
+            if (cleanUrl.isNotEmpty()) {
+                onLoadFailed?.invoke()
+            }
             return
         }
 
         val cacheKey = "url_$cleanUrl"
-        paletteCache[cacheKey]?.let { cached ->
-            applyPalette(cached)
-            onPaletteExtracted?.invoke(cached)
-            return
+        val cachedPair = synchronized(paletteCacheLock) {
+            val pal = paletteCache[cacheKey]
+            val bmp = bitmapCache[cacheKey]?.takeIf { !it.isRecycled }
+            pal to bmp
+        }
+        if (cachedPair.first != null) {
+            applyPalette(cachedPair.first!!)
+            onPaletteExtracted?.invoke(cachedPair.first!!)
+            if (onBitmapLoaded == null) {
+                return
+            }
+            if (cachedPair.second != null) {
+                onBitmapLoaded.invoke(cachedPair.second!!)
+                return
+            }
         }
 
         // Apply immediate deterministic palette while downloading the cover art
-        if (lastProcessedSignature != cacheKey) {
+        if (lastProcessedSignature != cacheKey && cachedPair.first == null) {
             val seedPalette = DominantColorExtractor.extractFromText("$title $artist")
             applyPalette(seedPalette)
             onPaletteExtracted?.invoke(seedPalette)
@@ -143,31 +201,50 @@ object AlbumArtThemeManager {
         urlFetchJob?.cancel()
         urlFetchJob = scope.launch(Dispatchers.IO) {
             var connection: HttpURLConnection? = null
+            var loadedSuccessfully = false
             try {
                 val url = URL(cleanUrl)
                 connection = (url.openConnection() as? HttpURLConnection)?.apply {
-                    connectTimeout = 4500
-                    readTimeout = 4500
+                    connectTimeout = 5500
+                    readTimeout = 5500
+                    instanceFollowRedirects = true
                     doInput = true
-                    setRequestProperty("User-Agent", "LyricsSync-ThemeEngine/2.0")
+                    setRequestProperty("User-Agent", "AuraLyrics/2.0 (Android)")
                     connect()
                 }
                 if (connection?.responseCode == HttpURLConnection.HTTP_OK) {
-                    val bitmap = connection.inputStream.use { stream ->
-                        BitmapFactory.decodeStream(stream)
+                    val bytes = connection.inputStream.use { stream ->
+                        val buffer = ByteArray(8192)
+                        val out = ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > 4 * 1024 * 1024) break // Cap cover download at 4MB
+                            out.write(buffer, 0, read)
+                        }
+                        out.toByteArray()
                     }
+                    val bitmap = decodeSampledBitmapFromBytes(bytes, 300, 300)
                     if (bitmap != null && !bitmap.isRecycled) {
-                        val scaled = if (bitmap.width > 256 || bitmap.height > 256) {
-                            Bitmap.createScaledBitmap(bitmap, 256, 256, true)
+                        val scaled = if (bitmap.width > 300 || bitmap.height > 300) {
+                            Bitmap.createScaledBitmap(bitmap, 300, 300, true).also {
+                                if (it !== bitmap && !bitmap.isRecycled) bitmap.recycle()
+                            }
                         } else {
                             bitmap
                         }
+                        val extracted = DominantColorExtractor.extractFromBitmap(scaled)
+                        synchronized(paletteCacheLock) {
+                            paletteCache[cacheKey] = extracted
+                            bitmapCache[cacheKey] = scaled
+                        }
+                        lastProcessedSignature = cacheKey
+                        loadedSuccessfully = true
                         withContext(Dispatchers.Main) {
                             onBitmapLoaded?.invoke(scaled)
                         }
-                        val extracted = DominantColorExtractor.extractFromBitmap(scaled)
-                        paletteCache[cacheKey] = extracted
-                        lastProcessedSignature = cacheKey
                         applyPalette(extracted)
                         withContext(Dispatchers.Main) {
                             onPaletteExtracted?.invoke(extracted)
@@ -180,7 +257,35 @@ object AlbumArtThemeManager {
                 try {
                     connection?.disconnect()
                 } catch (_: Throwable) {}
+                if (!loadedSuccessfully && onLoadFailed != null) {
+                    withContext(Dispatchers.Main) {
+                        try { onLoadFailed() } catch (_: Throwable) {}
+                    }
+                }
             }
+        }
+    }
+
+    private fun decodeSampledBitmapFromBytes(bytes: ByteArray, reqWidth: Int, reqHeight: Int): Bitmap? {
+        if (bytes.isEmpty()) return null
+        return try {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            var inSampleSize = 1
+            if (boundsOpts.outHeight > reqHeight || boundsOpts.outWidth > reqWidth) {
+                val halfHeight = boundsOpts.outHeight / 2
+                val halfWidth = boundsOpts.outWidth / 2
+                while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+                    inSampleSize *= 2
+                }
+            }
+            val decodeOpts = BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -195,8 +300,10 @@ object AlbumArtThemeManager {
         val signature = "${title.trim()} ${artist.trim()}".trim()
         if (signature.isEmpty()) return
         val cacheKey = "meta_${signature.lowercase()}"
-        val palette = paletteCache.getOrPut(cacheKey) {
-            DominantColorExtractor.extractFromText(signature)
+        val palette = synchronized(paletteCacheLock) {
+            paletteCache.getOrPut(cacheKey) {
+                DominantColorExtractor.extractFromText(signature)
+            }
         }
         lastProcessedSignature = cacheKey
         applyPalette(palette)
@@ -256,13 +363,8 @@ object AlbumArtThemeManager {
         val targetSecondary = if (isDynamicTheme) palette.lightVibrantSecondary else basePreset.secondaryColor
         val targetHighlight = if (isDynamicTheme) palette.highlightColor else basePreset.highlightColor
         val targetBackground = if (isDynamicTheme) {
-            val darkBase = palette.darkerShade
-            Color(
-                red = (darkBase.red * 0.14f + palette.dominantColor.red * 0.04f).coerceIn(0.02f, 0.16f),
-                green = (darkBase.green * 0.12f + palette.dominantColor.green * 0.04f).coerceIn(0.02f, 0.14f),
-                blue = (darkBase.blue * 0.16f + palette.dominantColor.blue * 0.05f).coerceIn(0.03f, 0.18f),
-                alpha = 1.0f
-            )
+            val richDark = lerp(Color(0xFF070910), palette.darkerShade, 0.75f)
+            lerp(richDark, palette.dominantColor, 0.12f).copy(alpha = 1.0f)
         } else {
             basePreset.backgroundColor
         }
