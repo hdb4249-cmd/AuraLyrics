@@ -103,7 +103,7 @@ object GeminiClient {
                     .post(body)
                     .build()
 
-                httpClient.newCall(request).execute().use { response ->
+                SharedHttpClient.executeCancellable(httpClient, request).use { response ->
                     val rawBody = response.body?.string().orEmpty()
                     if (response.isSuccessful && rawBody.isNotBlank()) {
                         val parsed = parseAudDResponseJson(rawBody)
@@ -153,10 +153,13 @@ object GeminiClient {
                 var recognizer: SpeechRecognizer? = null
                 var bestPartial = ""
                 var finished = false
+                var timeoutRunnable: Runnable? = null
 
                 fun finishWith(text: String) {
                     if (finished) return
                     finished = true
+                    timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                    timeoutRunnable = null
                     try {
                         recognizer?.stopListening()
                         recognizer?.cancel()
@@ -205,12 +208,14 @@ object GeminiClient {
                     }
                     recognizer.startListening(intent)
 
-                    mainHandler.postDelayed({
-                        finishWith(bestPartial)
-                    }, (timeoutMs - 250L).coerceAtLeast(1200L))
+                    val runnable = Runnable { finishWith(bestPartial) }
+                    timeoutRunnable = runnable
+                    mainHandler.postDelayed(runnable, (timeoutMs - 250L).coerceAtLeast(1200L))
 
                     cont.invokeOnCancellation {
                         mainHandler.post {
+                            timeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                            timeoutRunnable = null
                             try {
                                 recognizer?.cancel()
                                 recognizer?.destroy()
@@ -248,7 +253,7 @@ object GeminiClient {
 
             val lrcCandidates = mutableListOf<Triple<String, String, List<TimedLine>>>()
             try {
-                httpClient.newCall(lrcRequest).execute().use { resp ->
+                SharedHttpClient.executeCancellable(httpClient, lrcRequest).use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (resp.isSuccessful && body.trim().startsWith("[")) {
                         val arr = JSONArray(body)
@@ -267,6 +272,8 @@ object GeminiClient {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Throwable) {}
 
             // 2. If LRCLIB direct search didn't return synced lines, query AudD free findLyrics endpoint
@@ -277,7 +284,7 @@ object GeminiClient {
                     .get()
                     .build()
                 try {
-                    httpClient.newCall(findReq).execute().use { resp ->
+                    SharedHttpClient.executeCancellable(httpClient, findReq).use { resp ->
                         val body = resp.body?.string().orEmpty()
                         if (resp.isSuccessful && body.isNotBlank()) {
                             val root = JSONObject(body)
@@ -304,6 +311,8 @@ object GeminiClient {
                             }
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Throwable) {}
             }
 

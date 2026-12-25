@@ -390,7 +390,7 @@ object MusicMetadataAligner {
             .toSet()
     }
 
-    internal fun queryItunesCandidates(query: String, limit: Int = 5): List<MetadataCandidate> {
+    internal suspend fun queryItunesCandidates(query: String, limit: Int = 5): List<MetadataCandidate> {
         if (query.isBlank()) return emptyList()
         return try {
             val encoded = urlEncode(query)
@@ -399,7 +399,7 @@ object MusicMetadataAligner {
                 .url(url)
                 .header("User-Agent", "AuraLyrics/2.0")
                 .build()
-            client.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(client, req).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string().orEmpty()
                 val results = JSONObject(body).optJSONArray("results") ?: return emptyList()
@@ -436,7 +436,7 @@ object MusicMetadataAligner {
         }
     }
 
-    internal fun queryDeezerCandidates(query: String, limit: Int = 5): List<MetadataCandidate> {
+    internal suspend fun queryDeezerCandidates(query: String, limit: Int = 5): List<MetadataCandidate> {
         if (query.isBlank()) return emptyList()
         return try {
             val encoded = urlEncode(query)
@@ -445,7 +445,7 @@ object MusicMetadataAligner {
                 .url(url)
                 .header("User-Agent", "AuraLyrics/2.0")
                 .build()
-            client.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(client, req).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string().orEmpty()
                 val data = JSONObject(body).optJSONArray("data") ?: return emptyList()
@@ -486,7 +486,7 @@ object MusicMetadataAligner {
         }
     }
 
-    internal fun queryMusicBrainzCandidates(query: String, limit: Int = 4): List<MetadataCandidate> {
+    internal suspend fun queryMusicBrainzCandidates(query: String, limit: Int = 4): List<MetadataCandidate> {
         if (query.isBlank()) return emptyList()
         return try {
             val encoded = urlEncode(query)
@@ -496,7 +496,7 @@ object MusicMetadataAligner {
                 .header("User-Agent", "AuraLyrics/2.0 (support@auralyrics.app)")
                 .header("Accept", "application/json")
                 .build()
-            client.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(client, req).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string().orEmpty()
                 val recordings = JSONObject(body).optJSONArray("recordings") ?: return emptyList()

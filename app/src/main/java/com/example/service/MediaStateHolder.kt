@@ -695,25 +695,25 @@ object MediaStateHolder {
         synchronized(stateLock) {
             if (lastFailedCoverUrlKey == failureKey) return
             lastFailedCoverUrlKey = failureKey
-        }
-        coverFetchJob?.cancel()
-        coverFetchJob = scope.launch(Dispatchers.IO) {
-            val freshCover = sanitizeHttpArtUrl(
-                try { LrcLibClient.fetchTrackCoverArt(artist, title) } catch (_: Throwable) { "" }
-            )
-            if (expectedEpoch == trackEpoch && freshCover.isNotEmpty() && freshCover != failedUrl.trim()) {
-                _albumArtUrl.value = freshCover
-                SessionStateStorage.scheduleSave(immediate = true)
-                com.example.ui.theme.AlbumArtThemeManager.onAlbumArtUrlChanged(
-                    albumArtUrl = freshCover,
-                    title = title,
-                    artist = artist,
-                    onBitmapLoaded = { loadedBmp ->
-                        if (expectedEpoch == trackEpoch) {
-                            processAlbumArtBitmap(loadedBmp)
-                        }
-                    }
+            coverFetchJob?.cancel()
+            coverFetchJob = scope.launch(Dispatchers.IO) {
+                val freshCover = sanitizeHttpArtUrl(
+                    try { LrcLibClient.fetchTrackCoverArt(artist, title) } catch (_: Throwable) { "" }
                 )
+                if (expectedEpoch == trackEpoch && freshCover.isNotEmpty() && freshCover != failedUrl.trim()) {
+                    _albumArtUrl.value = freshCover
+                    SessionStateStorage.scheduleSave(immediate = true)
+                    com.example.ui.theme.AlbumArtThemeManager.onAlbumArtUrlChanged(
+                        albumArtUrl = freshCover,
+                        title = title,
+                        artist = artist,
+                        onBitmapLoaded = { loadedBmp ->
+                            if (expectedEpoch == trackEpoch) {
+                                processAlbumArtBitmap(loadedBmp)
+                            }
+                        }
+                    )
+                }
             }
         }
     }

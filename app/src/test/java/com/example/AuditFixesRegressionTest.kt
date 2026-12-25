@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.api.LrcLibClient
+import com.example.api.SharedHttpClient
 import com.example.data.SyncedLyricLine
 import com.example.data.TimedLine
 import com.example.security.AesGcmEndpointVault
@@ -12,6 +13,13 @@ import com.example.service.FloatingOverlayService
 import com.example.service.MediaStateHolder
 import com.example.service.SessionStateStorage
 import com.example.ui.components.splitGraphemeClusters
+import com.example.ui.theme.AlbumArtThemeManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -20,6 +28,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -129,5 +141,53 @@ class AuditFixesRegressionTest {
         val second = AesGcmEndpointVault.unseal(EndpointId.ITUNES_SEARCH)
         assertTrue(first.startsWith("https://"))
         assertEquals(first, second)
+    }
+
+    @Test
+    fun sharedHttpClient_executeCancellable_cancelsUnderlyingCallOnJobCancel() = runBlocking {
+        val started = CountDownLatch(1)
+        val callCanceled = AtomicBoolean(false)
+        val testClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val call = chain.call()
+                started.countDown()
+                val deadline = System.currentTimeMillis() + 3_000L
+                while (!call.isCanceled() && System.currentTimeMillis() < deadline) {
+                    try {
+                        Thread.sleep(15L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                callCanceled.set(call.isCanceled())
+                throw IOException("aborted")
+            }
+            .build()
+
+        val req = Request.Builder().url("https://example.invalid/slow").build()
+        val job = launch(Dispatchers.IO) {
+            SharedHttpClient.executeCancellable(testClient, req)
+        }
+        assertTrue("Request did not start in time", started.await(2, TimeUnit.SECONDS))
+        job.cancel()
+        job.join()
+        // Wait briefly for interceptor loop to observe cancellation flag
+        var waitedMs = 0L
+        while (!callCanceled.get() && waitedMs < 1_000L) {
+            delay(20L)
+            waitedMs += 20L
+        }
+        assertTrue("Expected OkHttp call to be canceled when coroutine was canceled", callCanceled.get())
+    }
+
+    @Test
+    fun albumArtThemeManager_onTrackMetadataChanged_appliesNewTrackDeterministically() {
+        AlbumArtThemeManager.clearCaches()
+        AlbumArtThemeManager.onTrackMetadataChanged("Track One", "Artist A")
+        val firstArgb = AlbumArtThemeManager.extractedColorArgb.value
+        AlbumArtThemeManager.onTrackMetadataChanged("Completely Different Song", "Artist Z")
+        val secondArgb = AlbumArtThemeManager.extractedColorArgb.value
+        assertTrue(firstArgb != 0L)
+        assertTrue(secondArgb != 0L)
     }
 }

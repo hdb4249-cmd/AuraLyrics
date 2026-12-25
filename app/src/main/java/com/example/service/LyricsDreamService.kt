@@ -297,7 +297,7 @@ object AodLockscreenManager {
     @Volatile
     private var isReceiverRegistered = false
     @Volatile
-    private var lastAutoLaunchElapsedMs = 0L
+    private var lastAutoLaunchElapsedMs = -AodAutoPolicy.LAUNCH_DEBOUNCE_MS
 
     private val _isAutoAodTriggerEnabled = MutableStateFlow(false)
     val isAutoAodTriggerEnabled = _isAutoAodTriggerEnabled.asStateFlow()
@@ -366,11 +366,6 @@ object AodLockscreenManager {
         } catch (_: Throwable) {
             System.currentTimeMillis()
         }
-        synchronized(registerLock) {
-            if ((nowElapsed - lastAutoLaunchElapsedMs) < AodAutoPolicy.LAUNCH_DEBOUNCE_MS) {
-                return
-            }
-        }
         if (_isDreamServiceActive.value && !isScreenOffTrigger) {
             return
         }
@@ -396,6 +391,13 @@ object AodLockscreenManager {
         }
         if (!allowed) return
 
+        synchronized(registerLock) {
+            if ((nowElapsed - lastAutoLaunchElapsedMs) < AodAutoPolicy.LAUNCH_DEBOUNCE_MS) {
+                return
+            }
+            lastAutoLaunchElapsedMs = nowElapsed
+        }
+
         try {
             val aodIntent = Intent(appCtx, LockScreenAodActivity::class.java).apply {
                 putExtra("EXTRA_MANUAL_PREVIEW", false)
@@ -406,7 +408,6 @@ object AodLockscreenManager {
                         Intent.FLAG_ACTIVITY_NO_USER_ACTION
                 )
             }
-            lastAutoLaunchElapsedMs = nowElapsed
             appCtx.startActivity(aodIntent)
         } catch (_: Exception) {
         }

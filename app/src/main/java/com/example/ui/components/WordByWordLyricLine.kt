@@ -98,6 +98,12 @@ fun WordByWordLyricLine(
             val words = remember(line, formattedText, line.durationMs) {
                 line.getOrComputeWordsForText(formattedText, line.durationMs)
             }
+            val wordClusters = remember(words, isAllCaps) {
+                words.map { tw ->
+                    val s = if (isAllCaps) tw.word.uppercase(Locale.getDefault()) else tw.word
+                    splitGraphemeClusters(s)
+                }
+            }
 
             val sungWeight = fontWeight
             val activeCharWeight = if (fontWeight.weight >= FontWeight.ExtraBold.weight) FontWeight.Black else FontWeight.ExtraBold
@@ -109,6 +115,7 @@ fun WordByWordLyricLine(
 
             val annotatedString = remember(
                 words,
+                wordClusters,
                 currentProgressMs,
                 effectivePrimary,
                 effectiveWhite,
@@ -139,7 +146,7 @@ fun WordByWordLyricLine(
                                 val duration = (tw.endMs - tw.startMs).coerceAtLeast(1)
                                 val fraction = ((currentProgressMs - tw.startMs).toFloat() / duration.toFloat()).coerceIn(0f, 1f)
 
-                                val clusters = splitGraphemeClusters(wordStr)
+                                val clusters = wordClusters[index]
                                 if (clusters.size > 1) {
                                     val sungCount = (fraction * clusters.size).toInt().coerceIn(0, clusters.size)
                                     if (sungCount > 0) {

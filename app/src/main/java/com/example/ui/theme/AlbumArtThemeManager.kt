@@ -137,6 +137,7 @@ object AlbumArtThemeManager {
         extractionJob = scope.launch {
             try {
                 val palette = DominantColorExtractor.extractFromBitmap(bitmap)
+                if (!currentCoroutineContext().isActive) return@launch
                 synchronized(paletteCacheLock) { paletteCache[cacheKey] = palette }
                 lastProcessedSignature = cacheKey
                 applyPalette(palette)
@@ -258,6 +259,7 @@ object AlbumArtThemeManager {
                         withContext(Dispatchers.Main) {
                             onBitmapLoaded?.invoke(scaled)
                         }
+                        if (!currentCoroutineContext().isActive) return@use
                         applyPalette(extracted)
                         withContext(Dispatchers.Main) {
                             onPaletteExtracted?.invoke(extracted)
@@ -311,6 +313,8 @@ object AlbumArtThemeManager {
     ) {
         val signature = "${title.trim()} ${artist.trim()}".trim()
         if (signature.isEmpty()) return
+        urlFetchJob?.cancel()
+        extractionJob?.cancel()
         val cacheKey = "meta_${signature.lowercase()}"
         val palette = synchronized(paletteCacheLock) {
             paletteCache.getOrPut(cacheKey) {

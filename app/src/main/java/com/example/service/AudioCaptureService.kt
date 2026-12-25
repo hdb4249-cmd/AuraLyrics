@@ -34,6 +34,7 @@ class AudioCaptureService : Service() {
     }
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + exceptionHandler)
     private val recordLock = Any()
+    private val readLock = Any()
     @Volatile
     private var captureJob: Job? = null
     private var audioRecord: AudioRecord? = null
@@ -598,17 +599,20 @@ class AudioCaptureService : Service() {
             try {
                 // Capture up to ~5.4s for reliable multi-phrase audio identification & instant device detection
                 while (isActive && _isCapturing.value && elapsedMs < MAX_CAPTURE_DURATION_MS) {
-                    val activeRec = synchronized(recordLock) { audioRecord }
-                    var readCount = 0
-                    if (activeRec != null) {
-                        readCount = try {
-                            if (activeRec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                                activeRec.read(pcmBuffer, 0, pcmBuffer.size)
-                            } else {
-                                0
+                    val readCount = synchronized(readLock) {
+                        val activeRec = synchronized(recordLock) { audioRecord }
+                        if (activeRec != null) {
+                            try {
+                                if (activeRec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                                    activeRec.read(pcmBuffer, 0, pcmBuffer.size)
+                                } else {
+                                    0
+                                }
+                            } catch (_: Throwable) {
+                                -1
                             }
-                        } catch (_: Throwable) {
-                            -1
+                        } else {
+                            0
                         }
                     }
 
@@ -869,25 +873,24 @@ class AudioCaptureService : Service() {
 
     private fun releaseAudioRecordSafe(expected: AudioRecord? = null) {
         val toRelease = synchronized(recordLock) {
-            val current = audioRecord ?: expected
-            if (current != null && (expected == null || current === expected || audioRecord === current)) {
-                audioRecord = null
-                current
-            } else {
-                null
-            }
+            val current = audioRecord ?: return@synchronized null
+            if (expected != null && current !== expected) return@synchronized null
+            audioRecord = null
+            current
         }
         if (toRelease != null) {
-            try {
-                if (toRelease.state == AudioRecord.STATE_INITIALIZED &&
-                    toRelease.recordingState == AudioRecord.RECORDSTATE_RECORDING
-                ) {
-                    toRelease.stop()
-                }
-            } catch (_: Exception) {}
-            try {
-                toRelease.release()
-            } catch (_: Exception) {}
+            synchronized(readLock) {
+                try {
+                    if (toRelease.state == AudioRecord.STATE_INITIALIZED &&
+                        toRelease.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                    ) {
+                        toRelease.stop()
+                    }
+                } catch (_: Exception) {}
+                try {
+                    toRelease.release()
+                } catch (_: Exception) {}
+            }
         }
     }
 

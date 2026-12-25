@@ -155,7 +155,7 @@ object LrcLibClient {
         val fifth: String
     )
 
-    private fun queryItunesTrackMeta(query: String): ItunesTrackMeta? {
+    private suspend fun queryItunesTrackMeta(query: String): ItunesTrackMeta? {
         if (query.isBlank()) return null
         return try {
             val encoded = urlEncode(query)
@@ -164,7 +164,7 @@ object LrcLibClient {
                 .url(url)
                 .header("User-Agent", "LyricsSyncOpenClient/2.0")
                 .build()
-            fastFallbackClient.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, req).use { resp ->
                 if (!resp.isSuccessful) return null
                 val body = resp.body?.string().orEmpty()
                 val results = JSONObject(body).optJSONArray("results") ?: return null
@@ -178,6 +178,8 @@ object LrcLibClient {
                 val art600 = if (art100.isNotBlank()) art100.replace("100x100bb", "600x600bb") else ""
                 if (tName.isNotBlank()) ItunesTrackMeta(tName, aName, cName, durSecs, art600) else null
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         }
@@ -379,7 +381,7 @@ object LrcLibClient {
                 .header("User-Agent", "LyricsSyncOpenClient/2.0")
                 .build()
 
-            client.newCall(request).execute().use { response ->
+            SharedHttpClient.executeCancellable(client, request).use { response ->
                 if (response.isSuccessful) {
                     val body = response.body?.string().orEmpty()
                     val results = JSONObject(body).optJSONArray("results")
@@ -391,6 +393,8 @@ object LrcLibClient {
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "Cover art lookup skipped for $query: ${e.message}")
         }
@@ -401,7 +405,7 @@ object LrcLibClient {
     // TIER 1 IMPLEMENTATIONS: LRCLIB (/api/get -> /api/search) & AMLL TTML DB
     // =========================================================================
 
-    private fun fetchLrcLibDirectGet(
+    private suspend fun fetchLrcLibDirectGet(
         artist: String,
         title: String,
         durationSecs: Long?
@@ -425,18 +429,20 @@ object LrcLibClient {
             .build()
 
         return try {
-            client.newCall(request).execute().use { response ->
+            SharedHttpClient.executeCancellable(client, request).use { response ->
                 if (!response.isSuccessful) return emptyList()
                 val payload = response.body?.string() ?: return emptyList()
                 decodeLrcLibJsonObject(JSONObject(payload), durationSecs)
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "LRCLIB /api/get exception for $title: ${e.message}")
             emptyList()
         }
     }
 
-    private fun fetchLrcLibFallbackSearch(
+    private suspend fun fetchLrcLibFallbackSearch(
         query: String,
         durationSecs: Long?
     ): List<TimedLine> {
@@ -450,7 +456,7 @@ object LrcLibClient {
             .build()
 
         return try {
-            client.newCall(request).execute().use { response ->
+            SharedHttpClient.executeCancellable(client, request).use { response ->
                 if (!response.isSuccessful) return emptyList()
                 val payload = response.body?.string() ?: return emptyList()
                 val array = JSONArray(payload)
@@ -503,6 +509,8 @@ object LrcLibClient {
                 }
                 if (bestSyncedLines.isNotEmpty()) bestSyncedLines else plainCandidate
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "LRCLIB /api/search exception for $query: ${e.message}")
             emptyList()
@@ -540,7 +548,7 @@ object LrcLibClient {
             }
         }
 
-        fun queryLrcLibIntoResults(searchUrlQuery: String) {
+        suspend fun queryLrcLibIntoResults(searchUrlQuery: String) {
             if (searchUrlQuery.isBlank()) return
             val endpoint = "${AesGcmEndpointVault.unseal(EndpointId.LRCLIB_SEARCH)}${urlEncode(searchUrlQuery)}"
             val request = Request.Builder()
@@ -548,7 +556,7 @@ object LrcLibClient {
                 .header("User-Agent", AesGcmEndpointVault.unseal(EndpointId.LRCLIB_UA))
                 .build()
             try {
-                client.newCall(request).execute().use { response ->
+                SharedHttpClient.executeCancellable(client, request).use { response ->
                     if (!response.isSuccessful) return
                     val payload = response.body?.string() ?: return
                     val array = JSONArray(payload)
@@ -585,6 +593,8 @@ object LrcLibClient {
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Throwable) {
                 Log.w(TAG, "LRCLIB candidate query error for $searchUrlQuery: ${e.message}")
             }
@@ -613,7 +623,7 @@ object LrcLibClient {
                         .url(kgUrl)
                         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                         .build()
-                    fastFallbackClient.newCall(kgReq).execute().use { kgResp ->
+                    SharedHttpClient.executeCancellable(fastFallbackClient, kgReq).use { kgResp ->
                         if (kgResp.isSuccessful) {
                             val kgBody = kgResp.body?.string().orEmpty()
                             val kgCandidates = JSONObject(kgBody).optJSONArray("candidates")
@@ -629,7 +639,7 @@ object LrcLibClient {
                                     if (cId.isNotBlank() && cKey.isNotBlank()) {
                                         val dlUrl = "$downloadBase?ver=1&client=pc&id=$cId&accesskey=$cKey&fmt=lrc&charset=utf8"
                                         val dlReq = Request.Builder().url(dlUrl).header("User-Agent", "Mozilla/5.0").build()
-                                        fastFallbackClient.newCall(dlReq).execute().use { dlResp ->
+                                        SharedHttpClient.executeCancellable(fastFallbackClient, dlReq).use { dlResp ->
                                             if (dlResp.isSuccessful) {
                                                 val dlBody = dlResp.body?.string().orEmpty()
                                                 val b64 = JSONObject(dlBody).optString("content", "")
@@ -659,6 +669,8 @@ object LrcLibClient {
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Throwable) {
                 Log.w(TAG, "KuGou candidate search skipped: ${e.message}")
             }
@@ -716,7 +728,7 @@ object LrcLibClient {
     /**
      * Queries AMLL TTML DB open community index via raw GitHub mirror for TTML / LRC synced files.
      */
-    private fun fetchAmllTtmlCatalog(artist: String, title: String): List<TimedLine> {
+    private suspend fun fetchAmllTtmlCatalog(artist: String, title: String): List<TimedLine> {
         if (title.isBlank()) return emptyList()
         return try {
             val normalizedKey = "${artist.trim()} - ${title.trim()}".replace(Regex("""[\\/:*?"<>|]"""), "_")
@@ -726,7 +738,7 @@ object LrcLibClient {
                 .url(rawUrl)
                 .header("User-Agent", "LyricsSyncOpenClient/2.0")
                 .build()
-            fastFallbackClient.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, req).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val xmlBody = resp.body?.string().orEmpty()
                 if (xmlBody.contains("<tt") || xmlBody.contains("<p ")) {
@@ -735,6 +747,8 @@ object LrcLibClient {
                     emptyList()
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             emptyList()
         }
@@ -744,7 +758,7 @@ object LrcLibClient {
     // TIER 2 IMPLEMENTATIONS: AES-GCM ENCRYPTED COMMUNITY SYNC PROVIDERS
     // =========================================================================
 
-    private fun fetchTier2CommunityProviders(
+    private suspend fun fetchTier2CommunityProviders(
         artist: String,
         title: String,
         durationSecs: Long?
@@ -767,7 +781,7 @@ object LrcLibClient {
         return emptyList()
     }
 
-    private fun querySimpMusicEndpoint(
+    private suspend fun querySimpMusicEndpoint(
         artist: String,
         title: String,
         durationSecs: Long?
@@ -785,7 +799,7 @@ object LrcLibClient {
                 .url(url)
                 .header("User-Agent", "LyricsSyncOpenClient/2.0")
                 .build()
-            fastFallbackClient.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, req).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
                 val root = JSONObject(body)
@@ -805,6 +819,8 @@ object LrcLibClient {
                 }
                 emptyList()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             emptyList()
         }
@@ -830,7 +846,7 @@ object LrcLibClient {
         }
     }
 
-    private fun queryBetterOrBiniEndpoint(
+    private suspend fun queryBetterOrBiniEndpoint(
         endpointId: EndpointId,
         artist: String,
         title: String,
@@ -844,7 +860,7 @@ object LrcLibClient {
                 .url(queryUrl)
                 .header("User-Agent", "LyricsSyncOpenClient/2.0")
                 .build()
-            fastFallbackClient.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, req).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
                 if (body.contains("<tt") || body.contains("<p ")) {
@@ -861,12 +877,14 @@ object LrcLibClient {
                 }
                 emptyList()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             emptyList()
         }
     }
 
-    private fun queryLrcRedEndpoint(
+    private suspend fun queryLrcRedEndpoint(
         artist: String,
         title: String,
         durationSecs: Long?
@@ -879,7 +897,7 @@ object LrcLibClient {
                 .url("$baseUrl?q=$q")
                 .header("User-Agent", "LyricsSyncOpenClient/2.0")
                 .build()
-            fastFallbackClient.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, req).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
                 if (body.trimStart().startsWith("[")) {
@@ -890,6 +908,8 @@ object LrcLibClient {
                 }
                 emptyList()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             emptyList()
         }
@@ -899,7 +919,7 @@ object LrcLibClient {
     // TIER 3 IMPLEMENTATIONS: ENCRYPTED MULTI-SCRIPT & EDITORIAL RESOLVERS
     // =========================================================================
 
-    private fun queryEncryptedMultiScriptResolver(artist: String, title: String): List<TimedLine> {
+    private suspend fun queryEncryptedMultiScriptResolver(artist: String, title: String): List<TimedLine> {
         val searchBase = AesGcmEndpointVault.unseal(EndpointId.MULTI_SCRIPT_SEARCH)
         val lyricBase = AesGcmEndpointVault.unseal(EndpointId.MULTI_SCRIPT_LYRIC)
         val originHeader = AesGcmEndpointVault.unseal(EndpointId.MULTI_SCRIPT_ORIGIN)
@@ -917,7 +937,7 @@ object LrcLibClient {
 
             var trackId = 0L
             val lowerTitle = title.trim().lowercase()
-            fastFallbackClient.newCall(searchReq).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, searchReq).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
                 val songs = JSONObject(body).optJSONObject("result")?.optJSONArray("songs") ?: return emptyList()
@@ -941,7 +961,7 @@ object LrcLibClient {
                 .header("Referer", originHeader)
                 .build()
 
-            fastFallbackClient.newCall(detailReq).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, detailReq).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
                 val json = JSONObject(body)
@@ -955,6 +975,8 @@ object LrcLibClient {
                     emptyList()
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             emptyList()
         }
@@ -963,7 +985,7 @@ object LrcLibClient {
     /**
      * Queries KuGou public lyrics search and base64 LRC download endpoints as failover.
      */
-    fun fetchKuGouLyrics(
+    suspend fun fetchKuGouLyrics(
         artist: String,
         title: String,
         durationSecs: Long?
@@ -992,7 +1014,7 @@ object LrcLibClient {
             var lyricId = ""
             var accessKey = ""
 
-            fastFallbackClient.newCall(searchReq).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, searchReq).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
                 val root = JSONObject(body)
@@ -1037,7 +1059,7 @@ object LrcLibClient {
                 .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
                 .build()
 
-            fastFallbackClient.newCall(downloadReq).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, downloadReq).use { resp ->
                 if (!resp.isSuccessful) return emptyList()
                 val body = resp.body?.string() ?: return emptyList()
                 val root = JSONObject(body)
@@ -1050,13 +1072,15 @@ object LrcLibClient {
                     } else emptyList()
                 } else emptyList()
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "KuGou lookup skipped for $title: ${e.message}")
             emptyList()
         }
     }
 
-    private fun queryEncryptedEditorialSummary(artist: String, title: String): String {
+    private suspend fun queryEncryptedEditorialSummary(artist: String, title: String): String {
         val searchBase = AesGcmEndpointVault.unseal(EndpointId.ANNOTATION_SEARCH)
         val detailBase = AesGcmEndpointVault.unseal(EndpointId.ANNOTATION_DETAIL)
         val query = "$title $artist".trim()
@@ -1070,7 +1094,7 @@ object LrcLibClient {
                 .build()
 
             var itemId = 0L
-            fastFallbackClient.newCall(req).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, req).use { resp ->
                 if (!resp.isSuccessful) return ""
                 val body = resp.body?.string() ?: return ""
                 val sections = JSONObject(body).optJSONObject("response")?.optJSONArray("sections") ?: return ""
@@ -1101,7 +1125,7 @@ object LrcLibClient {
                 .header("User-Agent", "Mozilla/5.0 (Android 14; Mobile)")
                 .build()
 
-            fastFallbackClient.newCall(detailReq).execute().use { resp ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, detailReq).use { resp ->
                 if (!resp.isSuccessful) return ""
                 val body = resp.body?.string() ?: return ""
                 val songNode = JSONObject(body).optJSONObject("response")?.optJSONObject("song") ?: return ""
@@ -1112,6 +1136,8 @@ object LrcLibClient {
                     ""
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             ""
         }
@@ -1121,7 +1147,7 @@ object LrcLibClient {
     // TIER 4 IMPLEMENTATION: LYRICS.OVH OPEN ARCHIVE
     // =========================================================================
 
-    private fun fetchLyricsOvhArchive(
+    private suspend fun fetchLyricsOvhArchive(
         artist: String,
         title: String,
         durationSecs: Long?
@@ -1134,7 +1160,7 @@ object LrcLibClient {
                 .header("User-Agent", "LyricsSyncOpenClient/2.0")
                 .build()
 
-            fastFallbackClient.newCall(request).execute().use { response ->
+            SharedHttpClient.executeCancellable(fastFallbackClient, request).use { response ->
                 if (!response.isSuccessful) return emptyList()
                 val bodyStr = response.body?.string() ?: return emptyList()
                 val plainLyrics = JSONObject(bodyStr).optString("lyrics", "").trim()
@@ -1144,6 +1170,8 @@ object LrcLibClient {
                     emptyList()
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             emptyList()
         }
