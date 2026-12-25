@@ -106,6 +106,7 @@ class MainActivity : ComponentActivity() {
       try {
         com.example.security.CodeIntegrityShield.verifyIntegrity(applicationContext)
         com.example.service.SystemAodSyncManager.init(applicationContext)
+        com.example.service.AodLockscreenManager.ensureRegistered(applicationContext)
         com.example.service.MediaNotificationListener.ensureConnectedAndRefresh(applicationContext)
       } catch (_: Throwable) {}
     }

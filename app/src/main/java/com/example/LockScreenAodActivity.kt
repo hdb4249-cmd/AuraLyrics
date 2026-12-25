@@ -29,10 +29,35 @@ class LockScreenAodActivity : ComponentActivity() {
 
     private var isManualPreviewState by mutableStateOf(true)
 
+    private fun dismissToLockscreen() {
+        try {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } catch (_: Exception) {}
+        if (!isFinishing && !isDestroyed) {
+            finish()
+        }
+    }
+
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         isManualPreviewState = intent.getBooleanExtra("EXTRA_MANUAL_PREVIEW", true)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        com.example.service.AodLockscreenManager.setAutoAodActivityActive(true)
+    }
+
+    override fun onStop() {
+        com.example.service.AodLockscreenManager.setAutoAodActivityActive(false)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        com.example.service.AodLockscreenManager.setAutoAodActivityActive(false)
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -110,7 +135,27 @@ class LockScreenAodActivity : ComponentActivity() {
 
             val ambientLux by com.example.service.SystemAodSyncManager.currentAmbientLuxFlow.collectAsState()
             val ambientLuxTier = com.example.service.SystemAodSyncManager.ambientLuxTier(ambientLux)
+            val isPlaying by AppMediaStateHolder.isPlaying.collectAsState()
+            val autoAodEnabled by com.example.service.AodLockscreenManager.isAutoAodTriggerEnabled.collectAsState()
             val isManualLaunch = isManualPreviewState
+
+            // Auto-dismiss back to the default system AOD or lock screen when playback stops
+            // (waits a brief grace window so track skips/buffering don't flicker the display).
+            androidx.compose.runtime.LaunchedEffect(isPlaying, isManualLaunch) {
+                if (com.example.service.AodAutoPolicy.shouldDismissOnPlaybackStop(isManualLaunch, isPlaying)) {
+                    kotlinx.coroutines.delay(com.example.service.AodAutoPolicy.AUTO_DISMISS_GRACE_MS)
+                    if (!AppMediaStateHolder.isPlaying.value) {
+                        dismissToLockscreen()
+                    }
+                }
+            }
+
+            // Dismiss immediately if user disables Auto-Launch while an auto-launched AOD is open
+            androidx.compose.runtime.LaunchedEffect(autoAodEnabled, isManualLaunch) {
+                if (!isManualLaunch && !autoAodEnabled) {
+                    dismissToLockscreen()
+                }
+            }
 
             // Dynamic AOD Screen Brightness & Power Sync (reacts live to ambient light & power changes)
             androidx.compose.runtime.LaunchedEffect(
@@ -126,7 +171,7 @@ class LockScreenAodActivity : ComponentActivity() {
                 if (!launchDecision.canLaunch) {
                     // Only dismiss if not a manual launch and policy explicitly suppresses
                     if (!isManualLaunch) {
-                        finish()
+                        dismissToLockscreen()
                         return@LaunchedEffect
                     }
                 }
@@ -153,7 +198,7 @@ class LockScreenAodActivity : ComponentActivity() {
                     fontFamily = customFontFamily,
                     lyricsFontSize = settings.lyricsFontSize,
                     lyricsFontWeight = settings.lyricsFontWeight,
-                    onClose = { finish() },
+                    onClose = { dismissToLockscreen() },
                     displayStyle = settings.lyricsDisplayStyle.ifEmpty { settings.displayStyle },
                     alignment = settings.aodLyricsAlignment,
                     lineMode = settings.aodLyricsLineMode,

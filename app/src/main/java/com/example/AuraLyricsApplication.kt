@@ -18,12 +18,37 @@ class AuraLyricsApplication : Application() {
 
     private var appStartElapsedMs: Long = 0L
 
+    private var startedMainActivityCount = 0
+
     override fun onCreate() {
         super.onCreate()
         appStartElapsedMs = android.os.SystemClock.elapsedRealtime()
 
         // Asynchronously restore last playback & lyrics snapshot off the main thread so cold start renders immediately
         SessionStateStorage.initAndRestoreAsync(this)
+
+        // Ensure automatic lock screen AOD triggers and playback observer are armed whenever app is running
+        com.example.service.AodLockscreenManager.ensureRegistered(this)
+
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {}
+            override fun onActivityStarted(activity: android.app.Activity) {
+                if (activity !is LockScreenAodActivity) {
+                    startedMainActivityCount++
+                    com.example.service.AodLockscreenManager.setMainAppForeground(startedMainActivityCount > 0)
+                }
+            }
+            override fun onActivityResumed(activity: android.app.Activity) {}
+            override fun onActivityPaused(activity: android.app.Activity) {}
+            override fun onActivityStopped(activity: android.app.Activity) {
+                if (activity !is LockScreenAodActivity) {
+                    startedMainActivityCount = (startedMainActivityCount - 1).coerceAtLeast(0)
+                    com.example.service.AodLockscreenManager.setMainAppForeground(startedMainActivityCount > 0)
+                }
+            }
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
+            override fun onActivityDestroyed(activity: android.app.Activity) {}
+        })
 
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->

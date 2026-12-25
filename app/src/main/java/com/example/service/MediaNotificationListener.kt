@@ -196,6 +196,37 @@ class MediaNotificationListener : NotificationListenerService() {
             return artBitmap to httpUrl
         }
 
+        fun isAnyExternalSessionPlaying(context: Context): Boolean {
+            val currentInstance = instance
+            if (currentInstance != null) {
+                val trackedPlaying = currentInstance.trackedControllers.values.any { (ctrl, _) ->
+                    try {
+                        ctrl.packageName != context.packageName &&
+                            ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                if (trackedPlaying) return true
+            }
+            if (!isNotificationServiceEnabled(context)) return false
+            return try {
+                val mgr = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+                val component = ComponentName(context, MediaNotificationListener::class.java)
+                val controllers = mgr?.getActiveSessions(component) ?: emptyList()
+                controllers.any { ctrl ->
+                    try {
+                        ctrl.packageName != context.packageName &&
+                            ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
         private fun ensureConnectedAndRefreshInternal(context: Context) {
             if (!isNotificationServiceEnabled(context)) {
                 Handler(Looper.getMainLooper()).post {
@@ -429,6 +460,13 @@ class MediaNotificationListener : NotificationListenerService() {
                 promoteToActiveController(bestController)
                 syncControllerToMediaState(bestController)
             }
+        } else {
+            activeController = null
+            pollingJob?.cancel()
+            pollingJob = null
+            if (!MediaStateHolder.isExternalAudioSessionActive() && MediaStateHolder.isPlaying.value) {
+                MediaStateHolder.setPlaying(false)
+            }
         }
     }
 
@@ -487,7 +525,11 @@ class MediaNotificationListener : NotificationListenerService() {
                     if (activeController?.sessionToken == controller.sessionToken) {
                         activeController = null
                         pollingJob?.cancel()
+                        pollingJob = null
                         if (!MediaStateHolder.isExternalAudioSessionActive()) {
+                            if (trackedControllers.isEmpty() && MediaStateHolder.isPlaying.value) {
+                                MediaStateHolder.setPlaying(false)
+                            }
                             refreshActiveMediaSessions()
                         }
                     }

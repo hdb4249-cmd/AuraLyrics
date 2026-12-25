@@ -1,11 +1,13 @@
 package com.example.service
 
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.service.dreams.DreamService
 import android.view.WindowManager
@@ -14,7 +16,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -110,6 +123,22 @@ class LyricsDreamService : DreamService() {
 
                 val ambientLux by SystemAodSyncManager.currentAmbientLuxFlow.collectAsState()
                 val ambientLuxTier = SystemAodSyncManager.ambientLuxTier(ambientLux)
+                val isPlaying by MediaStateHolder.isPlaying.collectAsState()
+                var sawPlaybackInDream by remember { mutableStateOf(false) }
+
+                LaunchedEffect(isPlaying) {
+                    if (isPlaying) {
+                        sawPlaybackInDream = true
+                    } else if (AodAutoPolicy.shouldDreamDismissOnPlaybackStop(sawPlaybackInDream, isPlaying)) {
+                        delay(AodAutoPolicy.AUTO_DISMISS_GRACE_MS)
+                        if (!MediaStateHolder.isPlaying.value) {
+                            try {
+                                window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                            } catch (_: Exception) {}
+                            finish()
+                        }
+                    }
+                }
 
                 // Brightness & Power State Synchronization
                 val resolvedBrightness = remember(settings.aodBrightnessMode, settings.aodManualBrightness, ambientLuxTier) {
@@ -126,6 +155,9 @@ class LyricsDreamService : DreamService() {
                 ) {
                     val decision = SystemAodSyncManager.shouldAodLaunch(this@LyricsDreamService, settings)
                     if (!decision.canLaunch) {
+                        try {
+                            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } catch (_: Exception) {}
                         finish()
                         return@LaunchedEffect
                     }
@@ -192,60 +224,216 @@ class LyricsDreamService : DreamService() {
 }
 
 /**
+ * Deterministic policy rules for automatic lock screen AOD display & dismissal.
+ */
+object AodAutoPolicy {
+    /** Brief grace window so track skips/buffering don't flicker or kill the lock screen AOD. */
+    const val AUTO_DISMISS_GRACE_MS = 2_500L
+
+    /** Minimum delay between automatic screen-off / playback-start activity launch attempts. */
+    const val LAUNCH_DEBOUNCE_MS = 1_500L
+
+    fun shouldLaunchOnScreenOff(
+        autoEnabled: Boolean,
+        isMusicPlaying: Boolean,
+        canLaunchByPolicy: Boolean
+    ): Boolean {
+        return autoEnabled && isMusicPlaying && canLaunchByPolicy
+    }
+
+    fun shouldLaunchOnPlaybackStart(
+        autoEnabled: Boolean,
+        isMusicPlaying: Boolean,
+        isDeviceLockedOrScreenOff: Boolean,
+        isMainAppForeground: Boolean,
+        isAodAlreadyVisible: Boolean,
+        canLaunchByPolicy: Boolean
+    ): Boolean {
+        return autoEnabled &&
+            isMusicPlaying &&
+            isDeviceLockedOrScreenOff &&
+            !isMainAppForeground &&
+            !isAodAlreadyVisible &&
+            canLaunchByPolicy
+    }
+
+    fun shouldDismissOnPlaybackStop(
+        isManualPreview: Boolean,
+        isMusicPlaying: Boolean
+    ): Boolean {
+        return !isManualPreview && !isMusicPlaying
+    }
+
+    fun shouldDreamDismissOnPlaybackStop(
+        sawPlaybackDuringSession: Boolean,
+        isMusicPlaying: Boolean
+    ): Boolean {
+        return sawPlaybackDuringSession && !isMusicPlaying
+    }
+}
+
+/**
  * Receiver & manager that listens for hardware screen-off / lock events (`Intent.ACTION_SCREEN_OFF`)
- * when Real AOD Lockscreen Override is enabled by the user, automatically launching [LockScreenAodActivity]
- * over the lockscreen so synchronized lyrics appear instead of default AOD wallpapers.
+ * and live playback transitions when Real AOD Lockscreen Override is enabled by the user:
+ * - Launches [LockScreenAodActivity] automatically over the lock screen whenever music is playing
+ *   and the app is running in the background.
+ * - Dismisses the AOD automatically when playback stops (after a short track-skip grace window)
+ *   so the default system AOD or lock screen resumes cleanly.
  */
 object AodLockscreenManager {
     private const val PREFS_NAME = "aod_lockscreen_prefs"
     private const val KEY_AUTO_AOD_ENABLED = "auto_aod_on_screen_off"
+
+    private val managerScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+    private var playbackObserverJob: Job? = null
+    private var appContextRef: Context? = null
     private var isReceiverRegistered = false
+    private var lastAutoLaunchElapsedMs = 0L
 
-    private val _isAutoAodTriggerEnabled = kotlinx.coroutines.flow.MutableStateFlow(false)
-    val isAutoAodTriggerEnabled = _isAutoAodTriggerEnabled
+    private val _isAutoAodTriggerEnabled = MutableStateFlow(false)
+    val isAutoAodTriggerEnabled = _isAutoAodTriggerEnabled.asStateFlow()
 
-    private val _isDreamServiceActive = kotlinx.coroutines.flow.MutableStateFlow(false)
-    val isDreamServiceActive = _isDreamServiceActive
+    private val _isDreamServiceActive = MutableStateFlow(false)
+    val isDreamServiceActive = _isDreamServiceActive.asStateFlow()
+
+    private val _isAutoAodActivityActive = MutableStateFlow(false)
+    val isAutoAodActivityActive = _isAutoAodActivityActive.asStateFlow()
+
+    private val _isMainAppForeground = MutableStateFlow(false)
+    val isMainAppForeground = _isMainAppForeground.asStateFlow()
 
     fun setDreamServiceActive(active: Boolean) {
         _isDreamServiceActive.value = active
     }
 
-    private val screenOffReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (context == null || intent?.action != Intent.ACTION_SCREEN_OFF) return
-            if (!isAutoAodEnabled(context)) return
+    fun setAutoAodActivityActive(active: Boolean) {
+        _isAutoAodActivityActive.value = active
+    }
 
-            // Safety check: Only launch AOD lockscreen if active music is actually playing!
-            if (!MediaStateHolder.isPlaying.value && MediaStateHolder.currentTitle.value.isBlank()) return
+    fun setMainAppForeground(foreground: Boolean) {
+        _isMainAppForeground.value = foreground
+    }
 
-            val appCtx = context.applicationContext
-            SystemAodSyncManager.init(appCtx)
+    fun isDeviceLockedOrScreenOff(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val pm = appCtx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val isScreenOff = try {
+            pm?.isInteractive == false
+        } catch (_: Throwable) {
+            false
+        }
+        val km = appCtx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val isLocked = try {
+            km?.isKeyguardLocked == true
+        } catch (_: Throwable) {
+            false
+        }
+        return isScreenOff || isLocked
+    }
 
-            // System AOD and Battery Saver synchronization check (lock-free cached read on BroadcastReceiver main thread):
-            val settings = SessionStateStorage.loadAodQuickSettings(appCtx)
-
-            val decision = SystemAodSyncManager.shouldAodLaunch(appCtx, settings)
-            if (!decision.canLaunch) {
-                return
+    private fun isMusicActivelyPlayingNow(appCtx: Context): Boolean {
+        if (MediaStateHolder.isExternalAudioSessionActive()) {
+            return MediaStateHolder.isPlaying.value
+        }
+        val listenerEnabled = MediaNotificationListener.isNotificationServiceEnabled(appCtx)
+        if (listenerEnabled && MediaStateHolder.isListenerConnected.value) {
+            val sessionPlaying = MediaNotificationListener.isAnyExternalSessionPlaying(appCtx)
+            if (sessionPlaying) return true
+            // Avoid stale "playing" state if the active music player already paused/stopped
+            if (MediaStateHolder.isPlaying.value && MediaStateHolder.sourceAppName.value != "Demo Player") {
+                MediaStateHolder.setPlaying(false)
+                return false
             }
+        }
+        return MediaStateHolder.isPlaying.value
+    }
 
-            // Launch AOD screen when screen turns off if overlay permission is granted or app is active
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)) {
-                try {
-                    val aodIntent = Intent(context, LockScreenAodActivity::class.java).apply {
-                        putExtra("EXTRA_MANUAL_PREVIEW", false)
-                        addFlags(
-                            Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                            Intent.FLAG_ACTIVITY_NO_USER_ACTION
-                        )
-                    }
-                    context.startActivity(aodIntent)
-                } catch (_: Exception) {
+    private fun launchLockScreenAodIfAllowed(appCtx: Context, isScreenOffTrigger: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(appCtx)) {
+            return
+        }
+        val nowElapsed = try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.currentTimeMillis()
+        }
+        if (_isAutoAodActivityActive.value && (nowElapsed - lastAutoLaunchElapsedMs) < AodAutoPolicy.LAUNCH_DEBOUNCE_MS) {
+            return
+        }
+        if (_isDreamServiceActive.value && !isScreenOffTrigger) {
+            return
+        }
+
+        SystemAodSyncManager.init(appCtx)
+        val settings = SessionStateStorage.loadAodQuickSettings(appCtx)
+        val decision = SystemAodSyncManager.shouldAodLaunch(appCtx, settings)
+        val allowed = if (isScreenOffTrigger) {
+            AodAutoPolicy.shouldLaunchOnScreenOff(
+                autoEnabled = isAutoAodEnabled(appCtx),
+                isMusicPlaying = true,
+                canLaunchByPolicy = decision.canLaunch
+            )
+        } else {
+            AodAutoPolicy.shouldLaunchOnPlaybackStart(
+                autoEnabled = isAutoAodEnabled(appCtx),
+                isMusicPlaying = true,
+                isDeviceLockedOrScreenOff = isDeviceLockedOrScreenOff(appCtx),
+                isMainAppForeground = _isMainAppForeground.value,
+                isAodAlreadyVisible = _isAutoAodActivityActive.value || _isDreamServiceActive.value,
+                canLaunchByPolicy = decision.canLaunch
+            )
+        }
+        if (!allowed) return
+
+        try {
+            val aodIntent = Intent(appCtx, LockScreenAodActivity::class.java).apply {
+                putExtra("EXTRA_MANUAL_PREVIEW", false)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_NO_USER_ACTION
+                )
+            }
+            lastAutoLaunchElapsedMs = nowElapsed
+            appCtx.startActivity(aodIntent)
+        } catch (_: Exception) {
+        }
+    }
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (context == null || intent == null) return
+            val appCtx = context.applicationContext
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    if (!isAutoAodEnabled(appCtx)) return
+                    if (!isMusicActivelyPlayingNow(appCtx)) return
+                    launchLockScreenAodIfAllowed(appCtx, isScreenOffTrigger = true)
                 }
             }
+        }
+    }
+
+    private fun startPlaybackObserverIfNeeded(appCtx: Context) {
+        appContextRef = appCtx
+        if (playbackObserverJob?.isActive == true) return
+        playbackObserverJob = managerScope.launch {
+            MediaStateHolder.isPlaying
+                .collectLatest { isPlaying ->
+                    val ctx = appContextRef ?: return@collectLatest
+                    if (!isPlaying) return@collectLatest
+                    if (!isAutoAodEnabled(ctx)) return@collectLatest
+                    if (!isDeviceLockedOrScreenOff(ctx)) return@collectLatest
+                    if (_isMainAppForeground.value) return@collectLatest
+                    if (_isAutoAodActivityActive.value || _isDreamServiceActive.value) return@collectLatest
+
+                    // Allow brief metadata settle before bringing up lock screen AOD
+                    delay(250L)
+                    if (isMusicActivelyPlayingNow(ctx)) {
+                        launchLockScreenAodIfAllowed(ctx, isScreenOffTrigger = false)
+                    }
+                }
         }
     }
 
@@ -275,15 +463,16 @@ object AodLockscreenManager {
     fun ensureRegistered(context: Context) {
         val appCtx = context.applicationContext
         _isAutoAodTriggerEnabled.value = isAutoAodEnabled(appCtx)
+        startPlaybackObserverIfNeeded(appCtx)
         if (isReceiverRegistered) return
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appCtx.registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                appCtx.registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
-                appCtx.registerReceiver(screenOffReceiver, filter)
+                appCtx.registerReceiver(screenStateReceiver, filter)
             }
             isReceiverRegistered = true
         } catch (_: Exception) {

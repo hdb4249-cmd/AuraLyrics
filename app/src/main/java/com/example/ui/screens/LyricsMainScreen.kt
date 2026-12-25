@@ -5235,10 +5235,27 @@ fun AodTab(
     onLaunchAod: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val autoTriggerEnabled by com.example.service.AodLockscreenManager.isAutoAodTriggerEnabled.collectAsState()
     val isDreaming by com.example.service.AodLockscreenManager.isDreamServiceActive.collectAsState()
-    val isIgnoringBattery = remember(context) {
-        com.example.service.AodLockscreenManager.isIgnoringBatteryOptimizations(context)
+    var hasOverlayForAod by remember(context) {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.M || android.provider.Settings.canDrawOverlays(context)
+        )
+    }
+    var isIgnoringBattery by remember(context) {
+        mutableStateOf(com.example.service.AodLockscreenManager.isIgnoringBatteryOptimizations(context))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                hasOverlayForAod = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                    android.provider.Settings.canDrawOverlays(context)
+                isIgnoringBattery = com.example.service.AodLockscreenManager.isIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val deviceCapability by viewModel.deviceAodCapability.collectAsState()
     val isBatterySaverActive by viewModel.isBatterySaverActive.collectAsState()
@@ -5819,7 +5836,7 @@ fun AodTab(
                         }
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Automatically displays the OLED Lyrics AOD over your lockscreen wallpaper whenever the screen turns off while music is playing.",
+                            text = "Automatically opens the OLED Lyrics AOD on the lock screen when music is playing while AuraLyrics runs in the background, and closes it when playback stops so your default AOD or lock screen returns.",
                             color = Color.LightGray.copy(alpha = 0.65f),
                             fontSize = 11.sp,
                             lineHeight = 14.sp
@@ -5830,8 +5847,81 @@ fun AodTab(
                         onCheckedChange = {
                             com.example.service.AodLockscreenManager.setAutoAodTriggerEnabled(context, it)
                         },
-                        colors = SwitchDefaults.colors(checkedThumbColor = theme.primaryColor)
+                        colors = SwitchDefaults.colors(checkedThumbColor = theme.primaryColor),
+                        modifier = Modifier.testTag("aod_auto_launch_switch")
                     )
+                }
+
+                if (autoTriggerEnabled) {
+                    if (!hasOverlayForAod) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFFFFB74D).copy(alpha = 0.12f))
+                                .border(1.dp, Color(0xFFFFB74D).copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Allow 'Display over other apps' so AOD can appear automatically on lock screen.",
+                                color = Color(0xFFFFE082),
+                                fontSize = 10.5.sp,
+                                lineHeight = 14.sp,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp)
+                            )
+                            TextButton(
+                                onClick = {
+                                    try {
+                                        val intent = android.content.Intent(
+                                            android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                            android.net.Uri.parse("package:${context.packageName}")
+                                        )
+                                        context.startActivity(intent)
+                                    } catch (_: Exception) {}
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("aod_grant_overlay_button"),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Grant", color = Color(0xFFFFB74D), fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    } else {
+                        val autoStatusColor = if (isPlaying) Color(0xFF4CAF50) else theme.primaryColor
+                        val autoStatusText = if (isPlaying) {
+                            "Active • Shows on lock while music plays, hides when stopped"
+                        } else {
+                            "Armed • Waiting for music playback in background"
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(autoStatusColor.copy(alpha = 0.1f))
+                                .border(1.dp, autoStatusColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.MusicNote else Icons.Default.Schedule,
+                                contentDescription = null,
+                                tint = autoStatusColor,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = autoStatusText,
+                                color = autoStatusColor,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
 
                 HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
