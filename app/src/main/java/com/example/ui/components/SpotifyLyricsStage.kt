@@ -242,12 +242,55 @@ fun SpotifyLyricsStage(
 
     var showReSearchDialog by remember { mutableStateOf(false) }
 
+    val rotationController = rememberLyricsRotationController()
+    val isLandscape = rotationController.isLandscape
+    val externalTvDisplay = rememberExternalTvDisplay()
+    var isTvCastEnabled by remember { mutableStateOf(true) }
+
+    // True edge-to-edge immersive fullscreen when rotated horizontally or mirroring to TV
+    ImmersiveFullscreenEffect(
+        hideSystemBars = isLandscape || externalTvDisplay != null,
+        keepScreenOn = true
+    )
+
+    val effectiveStageAuraColors = if (userSettings.isDynamicTheme) auraColors else emptyList()
+    val tvTimedLines = remember(multiScriptLyrics, useNativeScript) {
+        multiScriptLyrics.map { it.toTimedLine(useNativeScript) }
+    }
+    val tvResolvedWeight = remember(userSettings.lyricsFontWeight) {
+        com.example.ui.theme.OverlayThemeConfig.resolveFontWeight(userSettings.lyricsFontWeight)
+    }
+
+    BindTvLyricsPresentation(
+        externalDisplay = externalTvDisplay,
+        enabled = isTvCastEnabled,
+        state = TvLyricsDisplayState(
+            theme = resolvedTheme,
+            title = title,
+            artist = artist,
+            progress = progress,
+            duration = duration,
+            offsetMs = offsetState,
+            isPlaying = isPlaying,
+            lyricsList = tvTimedLines,
+            fontFamily = fontFamily,
+            baseFontSize = userSettings.lyricsFontSize,
+            fontWeight = tvResolvedWeight,
+            isAllCaps = userSettings.isAllCapsLyrics,
+            isWordSyncEnabled = effectiveWordSync,
+            showTranslation = userSettings.showTranslation,
+            useNativeScript = useNativeScript,
+            screenSaverType = effectiveScreenSaver,
+            panelBackgroundEffect = effectivePanelEffect,
+            auraColors = effectiveStageAuraColors
+        )
+    )
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(resolvedTheme.backgroundColor)
     ) {
-        val effectiveStageAuraColors = if (userSettings.isDynamicTheme) auraColors else emptyList()
         // 1. Dynamic Animated Karaoke Stage Canvas tinted with User Theme or Album Cover Palette
         KaraokeStageCanvas(
             theme = stageTheme,
@@ -285,23 +328,112 @@ fun SpotifyLyricsStage(
             )
         }
 
-        // 2. Main High-Craft Spotify Lyrics Layout
+        // 2. Main High-Craft Spotify Lyrics Layout (Adapts cleanly to Portrait & Landscape / TV)
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 12.dp)
+                .displayCutoutPadding()
+                .padding(
+                    horizontal = if (isLandscape) 24.dp else 20.dp,
+                    vertical = if (isLandscape) 8.dp else 12.dp
+                )
         ) {
-            // Top Stage Header: Close/Back Button (Clean minimal header)
-            if (onClose != null) {
+            // Top Stage Header: Close • (TV Cast when connected) • Rotate
+            val headerActions: @Composable () -> Unit = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (externalTvDisplay != null) {
+                        IconButton(
+                            onClick = { isTvCastEnabled = !isTvCastEnabled },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .background(
+                                    if (isTvCastEnabled) stageAccent.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.5f),
+                                    CircleShape
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isTvCastEnabled) stageAccent else stageAccent.copy(alpha = 0.4f),
+                                    CircleShape
+                                )
+                                .testTag("lyrics_stage_tv_fullscreen_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isTvCastEnabled) Icons.Default.CastConnected else Icons.Default.Cast,
+                                contentDescription = if (isTvCastEnabled) "TV Fullscreen Active" else "Show Fullscreen on TV",
+                                tint = if (isTvCastEnabled) stageAccent else Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = rotationController.toggleRotation,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .background(
+                                if (isLandscape) stageAccent.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.5f),
+                                CircleShape
+                            )
+                            .border(
+                                1.dp,
+                                if (isLandscape) stageAccent else stageAccent.copy(alpha = 0.4f),
+                                CircleShape
+                            )
+                            .testTag("lyrics_stage_rotate_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ScreenRotation,
+                            contentDescription = if (isLandscape) "Switch to Portrait" else "Rotate to Landscape",
+                            tint = if (isLandscape) stageAccent else Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            if (!isLandscape) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(top = 4.dp, bottom = 8.dp),
-                    horizontalArrangement = Arrangement.Start,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (onClose != null) {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .background(Color.Black.copy(alpha = 0.5f), CircleShape)
+                                .border(1.dp, stageAccent.copy(alpha = 0.4f), CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close Lyrics Stage",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.width(1.dp))
+                    }
+                    headerActions()
+                }
+            }
+
+            // Scrollable Shortcut Pills Row: (Close in landscape) • Romanize • Translate • Context • Word • (TV/Rotate in landscape)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = if (isLandscape) 6.dp else 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (isLandscape && onClose != null) {
                     IconButton(
                         onClick = onClose,
                         modifier = Modifier
@@ -317,17 +449,14 @@ fun SpotifyLyricsStage(
                         )
                     }
                 }
-            }
 
-            // Scrollable Shortcut Pills Row: Romanize • Translate • Context • Word (Zero Truncation)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                 // 1. Native vs Romanized Script Switch Pill
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -450,6 +579,10 @@ fun SpotifyLyricsStage(
                         maxLines = 1,
                         softWrap = false
                     )
+                }
+                }
+                if (isLandscape) {
+                    headerActions()
                 }
             }
 
@@ -630,8 +763,9 @@ fun SpotifyLyricsStage(
                                 }
                                 .padding(horizontal = if (isActive) 14.dp else 4.dp, vertical = 8.dp)
                         ) {
+                            val timedLine = remember(line, useNativeScript) { line.toTimedLine(useNativeScript) }
                             WordByWordLyricLine(
-                                line = line.toTimedLine(useNativeScript),
+                                line = timedLine,
                                 displayText = displayText,
                                 currentProgressMs = adjustedProgress,
                                 isActive = isActive,

@@ -74,6 +74,14 @@ fun AudioWaveformVisualizer(
             )
         }
     }
+    val fillPath = remember { Path() }
+    val strokePath1 = remember { Path() }
+    val strokePath2 = remember { Path() }
+    val strokePath3 = remember { Path() }
+    val blobPath1 = remember { Path() }
+    val blobPath2 = remember { Path() }
+    val blobPath3 = remember { Path() }
+    val ridgePath = remember { Path() }
 
     Canvas(modifier = modifier.fillMaxSize()) {
         val width = size.width
@@ -120,7 +128,11 @@ fun AudioWaveformVisualizer(
                     primaryColor = primaryColor,
                     secondaryColor = secondaryColor,
                     tertiaryColor = tertiaryColor,
-                    isDimmedAod = isDimmedAod
+                    isDimmedAod = isDimmedAod,
+                    fillPath = fillPath,
+                    strokePath1 = strokePath1,
+                    strokePath2 = strokePath2,
+                    strokePath3 = strokePath3
                 )
             }
             WaveformVisualizerStyle.RADIAL_PULSE -> {
@@ -157,7 +169,10 @@ fun AudioWaveformVisualizer(
                     primaryColor = primaryColor,
                     secondaryColor = secondaryColor,
                     tertiaryColor = tertiaryColor,
-                    isDimmedAod = isDimmedAod
+                    isDimmedAod = isDimmedAod,
+                    blobPath1 = blobPath1,
+                    blobPath2 = blobPath2,
+                    blobPath3 = blobPath3
                 )
             }
             WaveformVisualizerStyle.CYBER_WARP_GRID -> {
@@ -168,7 +183,8 @@ fun AudioWaveformVisualizer(
                     scrollPhase = t * 0.42f,
                     primaryColor = primaryColor,
                     secondaryColor = secondaryColor,
-                    isDimmedAod = isDimmedAod
+                    isDimmedAod = isDimmedAod,
+                    ridgePath = ridgePath
                 )
             }
         }
@@ -235,14 +251,19 @@ private fun DrawScope.drawSpectrumWaves(
     primaryColor: Color,
     secondaryColor: Color,
     tertiaryColor: Color,
-    isDimmedAod: Boolean
+    isDimmedAod: Boolean,
+    fillPath: Path,
+    strokePath1: Path,
+    strokePath2: Path,
+    strokePath3: Path
 ) {
     val centerY = height * 0.72f
     val baseWaveHeight = if (isDimmedAod) height * 0.125f else height * 0.14f
     val stepCount = amplitudes.size
     val stepX = width / (stepCount - 1)
 
-    val fillPath = Path().apply {
+    fillPath.reset()
+    fillPath.apply {
         moveTo(0f, height)
         lineTo(0f, centerY)
         for (i in 0 until stepCount - 1) {
@@ -272,7 +293,8 @@ private fun DrawScope.drawSpectrumWaves(
     )
 
     // Ribbon 1 (Primary luminous crest with outer neon bloom + bright core)
-    val strokePath1 = Path().apply {
+    strokePath1.reset()
+    strokePath1.apply {
         moveTo(0f, centerY - (amplitudes[0] * baseWaveHeight))
         for (i in 0 until stepCount - 1) {
             val x1 = i * stepX
@@ -307,7 +329,8 @@ private fun DrawScope.drawSpectrumWaves(
     )
 
     // Ribbon 2 (Counter-phase harmonic silk curve)
-    val strokePath2 = Path().apply {
+    strokePath2.reset()
+    strokePath2.apply {
         moveTo(0f, centerY + (amplitudes[0] * baseWaveHeight * 0.42f))
         for (i in 0 until stepCount - 1) {
             val x1 = i * stepX
@@ -332,7 +355,8 @@ private fun DrawScope.drawSpectrumWaves(
     )
 
     // Ribbon 3 + peak glow nodes
-    val strokePath3 = Path().apply {
+    strokePath3.reset()
+    strokePath3.apply {
         val lowerY = height * 0.80f
         moveTo(0f, lowerY)
         for (i in 0 until stepCount - 1) {
@@ -586,7 +610,10 @@ private fun DrawScope.drawLiquidPlasmaBlob(
     primaryColor: Color,
     secondaryColor: Color,
     tertiaryColor: Color,
-    isDimmedAod: Boolean
+    isDimmedAod: Boolean,
+    blobPath1: Path,
+    blobPath2: Path,
+    blobPath3: Path
 ) {
     val cx = width / 2f
     val cy = height * 0.50f
@@ -594,7 +621,7 @@ private fun DrawScope.drawLiquidPlasmaBlob(
     val pointCount = 24
     val angleStep = (2f * PI / pointCount).toFloat()
 
-    fun buildBlobPath(offsetX: Float, offsetY: Float, radiusMul: Float, dir: Float, phaseShift: Float): Path {
+    fun buildBlobPath(targetPath: Path, offsetX: Float, offsetY: Float, radiusMul: Float, dir: Float, phaseShift: Float): Path {
         val points = ArrayList<Offset>(pointCount)
         for (i in 0 until pointCount) {
             val angle = i * angleStep + (phase * 0.11f * dir)
@@ -605,22 +632,22 @@ private fun DrawScope.drawLiquidPlasmaBlob(
             val r = baseRadius * radiusMul + (amp * 44f) + distortion
             points.add(Offset(cx + offsetX + cos(angle) * r, cy + offsetY + sin(angle) * r))
         }
-        val path = Path()
+        targetPath.reset()
         val startMidX = (points.last().x + points[0].x) * 0.5f
         val startMidY = (points.last().y + points[0].y) * 0.5f
-        path.moveTo(startMidX, startMidY)
+        targetPath.moveTo(startMidX, startMidY)
         for (i in 0 until pointCount) {
             val current = points[i]
             val next = points[(i + 1) % pointCount]
-            path.quadraticTo(current.x, current.y, (current.x + next.x) * 0.5f, (current.y + next.y) * 0.5f)
+            targetPath.quadraticTo(current.x, current.y, (current.x + next.x) * 0.5f, (current.y + next.y) * 0.5f)
         }
-        path.close()
-        return path
+        targetPath.close()
+        return targetPath
     }
 
-    val blob1 = buildBlobPath(sin(phase * 0.42f) * 18f, cos(harmonicPhase * 0.35f) * 12f, 1.02f, 1f, 0f)
-    val blob2 = buildBlobPath(-sin(phase * 0.36f) * 20f, -cos(harmonicPhase * 0.42f) * 14f, 0.88f, -1f, 1.4f)
-    val blob3 = buildBlobPath(cos(phase * 0.32f) * 16f, sin(harmonicPhase * 0.38f) * 16f, 0.72f, 1f, 2.8f)
+    val blob1 = buildBlobPath(blobPath1, sin(phase * 0.42f) * 18f, cos(harmonicPhase * 0.35f) * 12f, 1.02f, 1f, 0f)
+    val blob2 = buildBlobPath(blobPath2, -sin(phase * 0.36f) * 20f, -cos(harmonicPhase * 0.42f) * 14f, 0.88f, -1f, 1.4f)
+    val blob3 = buildBlobPath(blobPath3, cos(phase * 0.32f) * 16f, sin(harmonicPhase * 0.38f) * 16f, 0.72f, 1f, 2.8f)
 
     drawPath(
         path = blob1,
@@ -704,7 +731,8 @@ private fun DrawScope.drawCyberWarpGrid(
     scrollPhase: Float,
     primaryColor: Color,
     secondaryColor: Color,
-    isDimmedAod: Boolean
+    isDimmedAod: Boolean,
+    ridgePath: Path
 ) {
     val horizonY = height * 0.62f
     val gridLines = 14
@@ -726,7 +754,8 @@ private fun DrawScope.drawCyberWarpGrid(
     )
 
     // Audio-reactive synthwave horizon ridge
-    val ridgePath = Path().apply {
+    ridgePath.reset()
+    ridgePath.apply {
         val ridgeStepX = width / (amplitudes.size - 1)
         moveTo(0f, horizonY)
         for (i in 0 until amplitudes.size) {

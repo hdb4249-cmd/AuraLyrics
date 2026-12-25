@@ -18,10 +18,10 @@ AuraLyrics is designed with a **privacy-first architecture**. Core lyrics synchr
 
 ## 2. Real-Time Lyrics & Metadata Providers
 
-To provide synchronized lyrics, phonetic Romanizations, translations, and album artwork, Lyrics Sync communicates with public and open music metadata providers. 
+To provide synchronized lyrics, phonetic Romanizations, translations, and album artwork, AuraLyrics communicates with public and open music metadata providers.
 
 ### Data Transmitted to Lyrics Providers
-When querying for lyrics or album artwork, Lyrics Sync transmits **strictly the minimal track metadata**:
+When querying for lyrics or album artwork, AuraLyrics transmits **strictly the minimal track metadata**:
 - **Track Title** (e.g., "Song Name")
 - **Artist Name** (e.g., "Artist Name")
 - **Track Duration in Seconds** (e.g., `214`)
@@ -31,10 +31,10 @@ When querying for lyrics or album artwork, Lyrics Sync transmits **strictly the 
 ### Provider List & Failover Hierarchy
 
 1. **LRCLIB.net (Primary Open Provider)**
-   - **Role:** Primary provider for synchronized line-by-line and word-by-word lyrics.
+   - **Role:** Primary provider for synchronized line-by-line and word-by-word lyrics, and lyric-phrase search during song identification.
    - **Method:** Exact match queries via `/api/get` with fallback to `/api/search`.
    - **Terms & Specification:** Free, open-source community lyrics database without rate limits or proprietary tracking.
-   - **Data Shared:** Track title, artist name, duration.
+   - **Data Shared:** Track title, artist name, duration (or spoken/sung lyric phrase for phrase-based identification).
 
 2. **AMLL TTML Community DB (Word & Line-Sync Repository)**
    - **Role:** High-accuracy community repository of word-by-word and line-by-line TTML and LRC archives.
@@ -64,22 +64,22 @@ When querying for lyrics or album artwork, Lyrics Sync transmits **strictly the 
    - **Method:** Public HTTPS metadata endpoints (`itunes.apple.com`, `api.deezer.com`, `musicbrainz.org`).
    - **Data Shared:** Song title and artist name.
 
-7. **Google Firebase AI Logic (On-Demand Song Identification & Lyrics Alignment)**
-   - **Role:** Used exclusively when the user taps the **Identify Song** microphone button to identify nearby playing music, estimate the live playback timestamp, and align missing multi-script lyrics.
-   - **Security:** Requests are protected by Firebase App Check attestation and transmitted over encrypted TLS.
-   - **Data Shared:** Brief (~5 second) transient WAV audio clip during active user-initiated song identification, immediately discarded from volatile RAM after processing. Never stored to device disk or used for advertising.
+7. **AudD Audio Fingerprinting & On-Device Android `SpeechRecognizer` (On-Demand Song Identification)**
+   - **Role:** Used exclusively when you tap the **Identify Song** microphone button to recognize nearby playing music, estimate the live playback timestamp, and match lyric phrases.
+   - **Method:** A brief (~5-second) transient WAV clip is transmitted over encrypted HTTPS to the free **AudD Audio Recognition API** (`api.audd.io`) alongside optional lyric phrase text transcribed via Android's `SpeechRecognizer` and matched against **LRCLIB** / AudD lyric search.
+   - **Data Shared:** Transient audio snippet and/or recognized lyric phrase only during active user-initiated identification; immediately discarded from volatile RAM after processing. Never stored to device disk or used for advertising.
 
 ---
 
 ## 3. Explicit Justifications for Android Permissions
 
-Google Play policies require clear and prominent disclosures for sensitive permissions. Lyrics Sync requests only the permissions strictly necessary to deliver its core functionality:
+Google Play policies require clear and prominent disclosures for sensitive permissions. AuraLyrics requests only the permissions strictly necessary to deliver its core functionality:
 
 ### A. Notification Access (`BIND_NOTIFICATION_LISTENER_SERVICE`)
-- **Purpose:** To detect music currently playing on your device (e.g., Spotify, YouTube Music, Apple Music, Tidal, Amazon Music, Soundcloud) and retrieve track title, artist name, and playback progress in real time.
+- **Purpose:** To detect music currently playing on your device (e.g., Spotify, YouTube Music, Apple Music, Tidal, Amazon Music, SoundCloud) and retrieve track title, artist name, and playback progress in real time.
 - **Strict Limitations:**
   - Used **strictly on-device** to interact with Android's `MediaSession` and media playback notifications.
-  - **Zero Access to Personal Communications:** Lyrics Sync **never reads, inspects, processes, or logs** personal text messages, SMS, WhatsApp/Telegram chats, emails, banking alerts, or any non-media notifications.
+  - **Zero Access to Personal Communications:** AuraLyrics **never reads, inspects, processes, or logs** personal text messages, SMS, WhatsApp/Telegram chats, emails, banking alerts, or any non-media notifications.
   - No notification data is ever transmitted over the network or saved to external servers.
 
 ### B. Display Over Other Apps (`SYSTEM_ALERT_WINDOW`)
@@ -90,7 +90,7 @@ Google Play policies require clear and prominent disclosures for sensitive permi
 - **Purpose:** Used solely for the optional on-demand ambient song recognition feature when you tap **Identify Song** to match music playing through external speakers.
 - **Strict Limitations:**
   - Recording runs only during the ~5-second active recognition window in transient volatile RAM memory.
-  - The short audio buffer is transmitted strictly on-demand over encrypted TLS to Google Firebase AI Logic (protected by Firebase App Check) solely to determine song identity and playback offset, and is immediately discarded.
+  - The short audio buffer is transmitted strictly on-demand over encrypted HTTPS to **AudD Audio Recognition** (`api.audd.io`) solely to determine song identity and playback offset (with optional on-device `SpeechRecognizer` phrase matching against LRCLIB), and is immediately discarded.
   - Audio is **never saved to device storage** and **never used for tracking or advertising**.
   - Microphone access is completely optional; manual search and live `MediaSession` listening function fully without microphone permission.
 
@@ -115,7 +115,7 @@ Google Play policies require clear and prominent disclosures for sensitive permi
 
 ## 6. Children's Privacy
 
-Lyrics Sync does not knowingly collect or solicit any personal information from children under the age of 13 (or under 16 in the European Union). The app does not require accounts or store personal data from any user.
+AuraLyrics does not knowingly collect or solicit any personal information from children under the age of 13 (or under 16 in the European Union). The app does not require accounts or store personal data from any user.
 
 ---
 
@@ -129,4 +129,4 @@ We may update this Privacy Policy from time to time to reflect new features or r
 
 If you have questions, feedback, or concerns regarding this Privacy Policy or our data practices, please contact us:
 - **Developer Support:** `hdb4249@gmail.com`
-- **Application:** Lyrics Sync for Android
+- **Application:** AuraLyrics for Android

@@ -135,7 +135,7 @@ class LyricsDreamService : DreamService() {
                             try {
                                 window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                             } catch (_: Exception) {}
-                            finish()
+                            safeFinish()
                         }
                     }
                 }
@@ -158,7 +158,7 @@ class LyricsDreamService : DreamService() {
                         try {
                             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         } catch (_: Exception) {}
-                        finish()
+                        safeFinish()
                         return@LaunchedEffect
                     }
                     window?.let { SystemAodSyncManager.applyBrightnessToWindow(it, resolvedBrightness) }
@@ -176,7 +176,7 @@ class LyricsDreamService : DreamService() {
                         fontFamily = customFontFamily,
                         lyricsFontSize = settings.lyricsFontSize,
                         lyricsFontWeight = settings.lyricsFontWeight,
-                        onClose = { finish() },
+                        onClose = { safeFinish() },
                         displayStyle = settings.lyricsDisplayStyle.ifEmpty { settings.displayStyle },
                         alignment = settings.aodLyricsAlignment,
                         lineMode = settings.aodLyricsLineMode,
@@ -220,6 +220,12 @@ class LyricsDreamService : DreamService() {
             owner.clear()
         }
         lifecycleOwner = null
+    }
+
+    private fun safeFinish() {
+        try {
+            finish()
+        } catch (_: Throwable) {}
     }
 }
 
@@ -287,7 +293,10 @@ object AodLockscreenManager {
     private val managerScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var playbackObserverJob: Job? = null
     private var appContextRef: Context? = null
+    private val registerLock = Any()
+    @Volatile
     private var isReceiverRegistered = false
+    @Volatile
     private var lastAutoLaunchElapsedMs = 0L
 
     private val _isAutoAodTriggerEnabled = MutableStateFlow(false)
@@ -357,8 +366,10 @@ object AodLockscreenManager {
         } catch (_: Throwable) {
             System.currentTimeMillis()
         }
-        if (_isAutoAodActivityActive.value && (nowElapsed - lastAutoLaunchElapsedMs) < AodAutoPolicy.LAUNCH_DEBOUNCE_MS) {
-            return
+        synchronized(registerLock) {
+            if ((nowElapsed - lastAutoLaunchElapsedMs) < AodAutoPolicy.LAUNCH_DEBOUNCE_MS) {
+                return
+            }
         }
         if (_isDreamServiceActive.value && !isScreenOffTrigger) {
             return
@@ -464,18 +475,20 @@ object AodLockscreenManager {
         val appCtx = context.applicationContext
         _isAutoAodTriggerEnabled.value = isAutoAodEnabled(appCtx)
         startPlaybackObserverIfNeeded(appCtx)
-        if (isReceiverRegistered) return
-        val filter = IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                appCtx.registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                appCtx.registerReceiver(screenStateReceiver, filter)
+        synchronized(registerLock) {
+            if (isReceiverRegistered) return
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
             }
-            isReceiverRegistered = true
-        } catch (_: Exception) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    appCtx.registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    appCtx.registerReceiver(screenStateReceiver, filter)
+                }
+                isReceiverRegistered = true
+            } catch (_: Exception) {
+            }
         }
     }
 

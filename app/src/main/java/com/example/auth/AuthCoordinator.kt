@@ -2,7 +2,6 @@ package com.example.auth
 
 import android.app.Activity
 import android.content.Context
-import android.content.MutableContextWrapper
 import android.util.Base64
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
@@ -73,9 +72,8 @@ object AuthCoordinator {
                 .addCredentialOption(signInWithGoogleOption)
                 .build()
 
-            val mutableContext = MutableContextWrapper(activity)
             val result = credentialManager.getCredential(
-                context = mutableContext,
+                context = activity,
                 request = request
             )
 

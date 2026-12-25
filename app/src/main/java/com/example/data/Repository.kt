@@ -13,7 +13,7 @@ class Repository(private val dao: LyricsDao) {
         selectedTheme = "Obsidian Cyber",
         selectedFont = "Outfit Geometric",
         isDynamicTheme = true,
-        screenSaver = "Purple Aurora Waves",
+        screenSaver = "Neon Audio Waveform",
         lyricsLayout = "Vertical Scroll",
         overlayOpacity = 0.75f,
         isPremium = false,
@@ -70,10 +70,6 @@ class Repository(private val dao: LyricsDao) {
         val durationMs = com.example.service.MediaStateHolder.duration.value
         val durationSecs = if (durationMs > 0L) durationMs / 1000L else 180L
         return syncRepository.getLyrics(artist, title, durationSecs)
-    }
-
-    private fun parseTimedLyricsRaw(raw: String): List<TimedLine> {
-        return LyricsCodec.deserialize(raw)
     }
 
     private fun serializeLyricsList(list: List<TimedLine>): String {

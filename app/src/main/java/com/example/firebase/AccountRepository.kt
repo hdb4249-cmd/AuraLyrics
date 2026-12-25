@@ -108,11 +108,23 @@ class AccountRepository(context: Context) {
                 docRef.get(Source.SERVER).await()
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                docRef.get().await()
+            } catch (serverErr: Exception) {
+                Log.w("AccountRepository", "Server profile read failed, checking cache: ${serverErr.message}")
+                try {
+                    docRef.get(Source.CACHE).await()
+                } catch (_: Exception) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Unable to verify your account while offline. Reconnect to the internet and try again.", serverErr)
+                    )
+                }
             }
 
             if (!snapshot.exists()) {
+                if (snapshot.metadata.isFromCache) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Unable to verify your account while offline. Reconnect to the internet and try again.")
+                    )
+                }
                 val initialPayload = hashMapOf(
                     "userId" to uid,
                     "email" to safeEmail,
@@ -154,7 +166,9 @@ class AccountRepository(context: Context) {
                     "providerId" to resolvedProvider,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                docRef.update(profileUpdates).await()
+                if (!snapshot.metadata.isFromCache) {
+                    docRef.update(profileUpdates).await()
+                }
 
                 Result.success(
                     existing.copy(
@@ -191,6 +205,11 @@ class AccountRepository(context: Context) {
                 docRef.get(Source.CACHE).await()
             }
             if (!snap.exists()) {
+                if (snap.metadata.isFromCache) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Unable to refresh account while offline. Please reconnect and try again.")
+                    )
+                }
                 val user = auth.currentUser
                 return@withContext if (user != null) {
                     syncUserProfileOnSignIn(user)

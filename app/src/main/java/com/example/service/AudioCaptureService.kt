@@ -33,6 +33,8 @@ class AudioCaptureService : Service() {
         android.util.Log.w("AudioCaptureService", "Audio capture coroutine error: ${t.message}")
     }
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + exceptionHandler)
+    private val recordLock = Any()
+    @Volatile
     private var captureJob: Job? = null
     private var audioRecord: AudioRecord? = null
 
@@ -195,7 +197,8 @@ class AudioCaptureService : Service() {
             _activeMatch.value = null
 
             fallbackJob?.cancel()
-            fallbackJob = fallbackScope.launch {
+            lateinit var currentJob: Job
+            currentJob = fallbackScope.launch {
                 try {
                     val catalog = AudioRecognitionEngine.DEFAULT_CATALOG
                     val startTime = SystemClock.elapsedRealtime()
@@ -273,9 +276,13 @@ class AudioCaptureService : Service() {
                         _captureStatusText.value = errMsg
                     }
                 } finally {
-                    _isCapturing.value = false
+                    if (fallbackJob === coroutineContext[Job]) {
+                        fallbackJob = null
+                        _isCapturing.value = false
+                    }
                 }
             }
+            fallbackJob = currentJob
         }
 
         private suspend fun resolveRealSameDeviceSong(
@@ -350,14 +357,21 @@ class AudioCaptureService : Service() {
                     song.multiScriptLyrics.map { it.toTimedLine(MediaStateHolder.useNativeScript.value) }
                 )
             }
-            MediaStateHolder.triggerSeekTo(offsetMs.coerceAtLeast(0L))
+            if (!preserveDeviceTransport) {
+                MediaStateHolder.triggerSeekTo(offsetMs.coerceAtLeast(0L))
+            }
             MediaStateHolder.setPlaying(true)
+        }
+
+        fun clearActiveMatch() {
+            _activeMatch.value = null
         }
 
         fun stopCapture(context: Context) {
             fallbackJob?.cancel()
             fallbackJob = null
             _terminalError.value = null
+            _activeMatch.value = null
             _isCapturing.value = false
             _captureStatusText.value = "Idle"
             val intent = Intent(context, AudioCaptureService::class.java).apply {
@@ -463,7 +477,7 @@ class AudioCaptureService : Service() {
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && hasMicPerm) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPerm) {
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
@@ -473,11 +487,13 @@ class AudioCaptureService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             true
-        } catch (_: Throwable) {
+        } catch (e: Throwable) {
+            android.util.Log.w("AudioCaptureService", "Typed microphone startForeground failed: ${e.message}")
             try {
                 startForeground(NOTIFICATION_ID, notification)
                 true
-            } catch (_: Throwable) {
+            } catch (fallbackErr: Throwable) {
+                android.util.Log.e("AudioCaptureService", "Fallback startForeground failed: ${fallbackErr.message}")
                 false
             }
         }
@@ -553,7 +569,9 @@ class AudioCaptureService : Service() {
                             candidate.startRecording()
                             if (candidate.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                                 record = candidate
-                                audioRecord = candidate
+                                synchronized(recordLock) {
+                                    audioRecord = candidate
+                                }
                                 break
                             } else {
                                 candidate.release()
@@ -580,10 +598,15 @@ class AudioCaptureService : Service() {
             try {
                 // Capture up to ~5.4s for reliable multi-phrase audio identification & instant device detection
                 while (isActive && _isCapturing.value && elapsedMs < MAX_CAPTURE_DURATION_MS) {
+                    val activeRec = synchronized(recordLock) { audioRecord }
                     var readCount = 0
-                    if (record != null && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    if (activeRec != null) {
                         readCount = try {
-                            record.read(pcmBuffer, 0, pcmBuffer.size)
+                            if (activeRec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                                activeRec.read(pcmBuffer, 0, pcmBuffer.size)
+                            } else {
+                                0
+                            }
                         } catch (_: Throwable) {
                             -1
                         }
@@ -678,12 +701,8 @@ class AudioCaptureService : Service() {
 
                 // Release AudioRecord immediately after sampling so on-device SpeechRecognizer can access the mic if needed
                 val hadValidAudioRecord = record != null
-                try {
-                    record?.stop()
-                    record?.release()
-                } catch (_: Exception) {}
+                releaseAudioRecordSafe(record)
                 record = null
-                audioRecord = null
 
                 // 2. Ambient microphone recognition after capture window (100% token-free)
                 if (_activeMatch.value == null && isActive && _isCapturing.value) {
@@ -840,9 +859,35 @@ class AudioCaptureService : Service() {
                     }
                 }
             } finally {
-                stopCaptureInternal()
-                stopSelf()
+                if (captureJob === coroutineContext[Job]) {
+                    stopCaptureInternal(fromCurrentJob = true)
+                    stopSelf()
+                }
             }
+        }
+    }
+
+    private fun releaseAudioRecordSafe(expected: AudioRecord? = null) {
+        val toRelease = synchronized(recordLock) {
+            val current = audioRecord ?: expected
+            if (current != null && (expected == null || current === expected || audioRecord === current)) {
+                audioRecord = null
+                current
+            } else {
+                null
+            }
+        }
+        if (toRelease != null) {
+            try {
+                if (toRelease.state == AudioRecord.STATE_INITIALIZED &&
+                    toRelease.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                ) {
+                    toRelease.stop()
+                }
+            } catch (_: Exception) {}
+            try {
+                toRelease.release()
+            } catch (_: Exception) {}
         }
     }
 
@@ -854,14 +899,12 @@ class AudioCaptureService : Service() {
         applyMatchedSongStatic(song, offsetMs, preserveDeviceTransport)
     }
 
-    private fun stopCaptureInternal() {
-        captureJob?.cancel()
+    private fun stopCaptureInternal(fromCurrentJob: Boolean = false) {
+        if (!fromCurrentJob) {
+            captureJob?.cancel()
+        }
         captureJob = null
-        try {
-            audioRecord?.stop()
-            audioRecord?.release()
-        } catch (_: Exception) {}
-        audioRecord = null
+        releaseAudioRecordSafe()
         _isCapturing.value = false
         _captureStatusText.value = when {
             _activeMatch.value != null -> "Identified: ${_activeMatch.value?.song?.title}"

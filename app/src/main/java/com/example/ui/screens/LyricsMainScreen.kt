@@ -424,7 +424,7 @@ fun LyricsMainScreen(
                 Toast.makeText(context, "Listening to nearby & device audio...", Toast.LENGTH_SHORT).show()
             }
         } else {
-            val elapsed = System.currentTimeMillis() - micPromptLaunchedAtMs
+            val elapsed = android.os.SystemClock.elapsedRealtime() - micPromptLaunchedAtMs
             val activity = context as? android.app.Activity
             val canShowRationale = activity != null && androidx.core.app.ActivityCompat.shouldShowRequestPermissionRationale(
                 activity,
@@ -512,7 +512,7 @@ fun LyricsMainScreen(
         }
         if (bypassSessionIgnore || !ignoredPermissionsThisSession.contains("mic")) {
             pendingFeatureAfterPermission = "mic"
-            micPromptLaunchedAtMs = System.currentTimeMillis()
+            micPromptLaunchedAtMs = android.os.SystemClock.elapsedRealtime()
             globalMicPermissionLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -7754,6 +7754,10 @@ fun FullscreenSaverScreen(
     val saverOffset by MediaStateHolder.lyricsOffset.collectAsState()
     val liveAuraColors by MediaStateHolder.auraColors.collectAsState()
     val effectiveSaverAuraColors = if (isDynamicTheme) liveAuraColors else emptyList()
+    val rotationController = com.example.ui.components.rememberLyricsRotationController()
+    val isLandscape = rotationController.isLandscape
+    val externalTvDisplay = com.example.ui.components.rememberExternalTvDisplay()
+    var isTvCastEnabled by remember { mutableStateOf(true) }
     val saverActiveIdx = remember(lyricsList, progress, saverOffset) {
         if (lyricsList.isEmpty()) -1
         else {
@@ -7761,6 +7765,39 @@ fun FullscreenSaverScreen(
             if (idx == -1) 0 else idx.coerceIn(0, lyricsList.lastIndex)
         }
     }
+
+    // True edge-to-edge immersive fullscreen when rotated horizontally or on saver/TV mirroring
+    com.example.ui.components.ImmersiveFullscreenEffect(
+        hideSystemBars = isLandscape || externalTvDisplay != null,
+        keepScreenOn = true
+    )
+
+    // Automatically project full-screen 16:9 lyrics on any connected TV / screencast display
+    com.example.ui.components.BindTvLyricsPresentation(
+        externalDisplay = externalTvDisplay,
+        enabled = isTvCastEnabled,
+        state = com.example.ui.components.TvLyricsDisplayState(
+            theme = theme,
+            title = title,
+            artist = artist,
+            progress = progress,
+            duration = duration,
+            offsetMs = saverOffset,
+            isPlaying = isPlaying,
+            lyricsList = lyricsList,
+            fontFamily = fontFamily,
+            baseFontSize = lyricsFontSize,
+            fontWeight = OverlayThemeConfig.resolveFontWeight(lyricsFontWeight),
+            isAllCaps = isAllCaps,
+            isWordSyncEnabled = true,
+            showTranslation = false,
+            useNativeScript = true,
+            screenSaverType = saverType,
+            panelBackgroundEffect = panelBackgroundEffect,
+            auraColors = effectiveSaverAuraColors
+        )
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -7793,34 +7830,96 @@ fun FullscreenSaverScreen(
             )
         }
 
-        // Close full screen
-        IconButton(
-            onClick = onClose,
+        // Top-right controls: TV Fullscreen toggle (when connected), Rotate, Close
+        Row(
             modifier = Modifier
-                .statusBarsPadding()
-                .padding(20.dp)
-                .size(48.dp)
                 .align(Alignment.TopEnd)
-                .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                .statusBarsPadding()
+                .displayCutoutPadding()
+                .padding(horizontal = if (isLandscape) 18.dp else 16.dp, vertical = if (isLandscape) 10.dp else 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+            if (externalTvDisplay != null) {
+                IconButton(
+                    onClick = { isTvCastEnabled = !isTvCastEnabled },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .background(
+                            if (isTvCastEnabled) theme.primaryColor.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.55f),
+                            CircleShape
+                        )
+                        .border(
+                            1.dp,
+                            if (isTvCastEnabled) theme.primaryColor else Color.White.copy(alpha = 0.28f),
+                            CircleShape
+                        )
+                        .testTag("saver_tv_fullscreen_btn")
+                ) {
+                    Icon(
+                        imageVector = if (isTvCastEnabled) Icons.Default.CastConnected else Icons.Default.Cast,
+                        contentDescription = if (isTvCastEnabled) "TV Fullscreen Active" else "Show Fullscreen on TV",
+                        tint = if (isTvCastEnabled) theme.primaryColor else Color.White
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = rotationController.toggleRotation,
+                modifier = Modifier
+                    .size(48.dp)
+                    .background(
+                        if (isLandscape) theme.primaryColor.copy(alpha = 0.28f) else Color.Black.copy(alpha = 0.55f),
+                        CircleShape
+                    )
+                    .border(
+                        1.dp,
+                        if (isLandscape) theme.primaryColor else Color.White.copy(alpha = 0.28f),
+                        CircleShape
+                    )
+                    .testTag("saver_rotate_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ScreenRotation,
+                    contentDescription = if (isLandscape) "Switch to Portrait" else "Rotate to Landscape",
+                    tint = if (isLandscape) theme.primaryColor else Color.White
+                )
+            }
+
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier
+                    .size(48.dp)
+                    .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                    .testTag("saver_close_btn")
+            ) {
+                Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+            }
         }
 
-        // Concentrated elegant central lyric rendering block
+        // Concentrated elegant central lyric rendering block (adapts to portrait & widescreen landscape/TV)
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(24.dp),
+                .displayCutoutPadding()
+                .padding(
+                    horizontal = if (isLandscape) 48.dp else 24.dp,
+                    vertical = if (isLandscape) 12.dp else 24.dp
+                ),
             verticalArrangement = Arrangement.SpaceBetween,
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             // Track badge header info
-            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(top = 16.dp)) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .padding(top = if (isLandscape) 4.dp else 16.dp, end = if (isLandscape) 120.dp else 0.dp, start = if (isLandscape) 120.dp else 0.dp)
+            ) {
                 Text(
                     text = title.uppercase(),
-                    fontSize = 14.sp,
+                    fontSize = if (isLandscape) 13.sp else 14.sp,
                     fontWeight = FontWeight.Bold,
                     color = theme.primaryColor,
                     letterSpacing = 2.sp,
@@ -7829,7 +7928,7 @@ fun FullscreenSaverScreen(
                 )
                 Text(
                     text = artist,
-                    fontSize = 12.sp,
+                    fontSize = if (isLandscape) 11.sp else 12.sp,
                     color = Color.White.copy(alpha = 0.6f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -7840,7 +7939,8 @@ fun FullscreenSaverScreen(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
+                    .fillMaxWidth()
+                    .widthIn(max = if (isLandscape) 960.dp else 640.dp),
                 contentAlignment = Alignment.Center
             ) {
                 if (lyricsList.isEmpty()) {
@@ -7852,7 +7952,7 @@ fun FullscreenSaverScreen(
                         theme = theme,
                         fontFamily = fontFamily,
                         lyricsLayout = lyricsLayout,
-                        fontSize = lyricsFontSize + 2, // slightly larger in full immersive mode
+                        fontSize = if (isLandscape) lyricsFontSize + 5 else lyricsFontSize + 2,
                         fontWeight = OverlayThemeConfig.resolveFontWeight(lyricsFontWeight),
                         isHapticEnabled = isHapticEnabled,
                         displayStyle = displayStyle,
@@ -7866,7 +7966,7 @@ fun FullscreenSaverScreen(
                 modifier = Modifier
                     .clip(RoundedCornerShape(28.dp))
                     .background(Color.Black.copy(alpha = 0.65f))
-                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                    .padding(horizontal = if (isLandscape) 18.dp else 20.dp, vertical = if (isLandscape) 6.dp else 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
@@ -7887,6 +7987,16 @@ fun FullscreenSaverScreen(
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.Bold
                 )
+                if (externalTvDisplay != null && isTvCastEnabled) {
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "TV FULLSCREEN",
+                        color = theme.primaryColor,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.sp
+                    )
+                }
             }
         }
     }

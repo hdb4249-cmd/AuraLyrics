@@ -44,6 +44,7 @@ object SessionStateStorage {
     private const val PREFS_SESSION = "aura_session_state"
     private const val KEY_SESSION_JSON = "session_snapshot_v1"
     private const val PREFS_AOD = "aura_aod_quick_prefs"
+    const val MAX_OFFSET_MS = 15_000L
 
     private val exceptionHandler = CoroutineExceptionHandler { _, t ->
         Log.w(TAG, "Storage coroutine error: ${t.message}")
@@ -55,25 +56,29 @@ object SessionStateStorage {
     @Volatile
     private var appContext: Context? = null
 
-    @Volatile
     private var activeSaveJob: Job? = null
 
-    @Volatile
     private var lastPeriodicSaveElapsedMs: Long = 0L
 
-    @Volatile
     private var latestGeneration: Long = 0L
+
+    @Volatile
+    private var restoreCompleted: Boolean = false
 
     fun initAndRestore(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
         try {
-            val snapshot = readSnapshot(ctx) ?: return
-            if (MediaStateHolder.currentTitle.value.isBlank() && snapshot.title.isNotBlank()) {
+            val snapshot = readSnapshot(ctx)
+            if (snapshot != null && MediaStateHolder.currentTitle.value.isBlank() && snapshot.title.isNotBlank()) {
                 MediaStateHolder.restorePersistedSession(snapshot)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to restore session snapshot: ${t.message}")
+        } finally {
+            synchronized(storageLock) {
+                restoreCompleted = true
+            }
         }
     }
 
@@ -89,34 +94,41 @@ object SessionStateStorage {
         appContext = context.applicationContext
     }
 
+    internal fun resetRestoreGateForTest(completed: Boolean) {
+        synchronized(storageLock) {
+            restoreCompleted = completed
+        }
+    }
+
     /**
      * Schedules an asynchronous disk write of the current playback & lyrics state.
      * Throttles rapid progress updates unless [immediate] is true (track change, lyrics loaded, pause, trim).
+     * Ignored until initial cold-start restore finishes so empty initial emissions never wipe a saved session.
      */
     fun scheduleSave(immediate: Boolean = false) {
         val ctx = appContext ?: return
         val now = SystemClock.elapsedRealtime()
-        if (!immediate && now - lastPeriodicSaveElapsedMs < 2500L) {
-            return
-        }
-        lastPeriodicSaveElapsedMs = now
-
         val gen: Long
         synchronized(storageLock) {
+            if (!restoreCompleted) return
+            if (!immediate && now - lastPeriodicSaveElapsedMs < 2500L) {
+                return
+            }
+            lastPeriodicSaveElapsedMs = now
             latestGeneration++
             gen = latestGeneration
-        }
-        val snapshot = MediaStateHolder.captureSessionSnapshot()
-        activeSaveJob?.cancel()
-        if (immediate) {
-            activeSaveJob = ioScope.launch {
-                writeSnapshotIfLatest(ctx, snapshot, gen)
-            }
-        } else {
-            activeSaveJob = ioScope.launch {
-                delay(350L)
-                val freshSnapshot = MediaStateHolder.captureSessionSnapshot()
-                writeSnapshotIfLatest(ctx, freshSnapshot, gen)
+            activeSaveJob?.cancel()
+            val snapshot = MediaStateHolder.captureSessionSnapshot()
+            activeSaveJob = if (immediate) {
+                ioScope.launch {
+                    writeSnapshotIfLatest(ctx, snapshot, gen)
+                }
+            } else {
+                ioScope.launch {
+                    delay(350L)
+                    val freshSnapshot = MediaStateHolder.captureSessionSnapshot()
+                    writeSnapshotIfLatest(ctx, freshSnapshot, gen)
+                }
             }
         }
     }
@@ -127,15 +139,15 @@ object SessionStateStorage {
     fun flushSnapshotAsync() {
         val ctx = appContext ?: return
         try {
-            activeSaveJob?.cancel()
-            val gen: Long
             synchronized(storageLock) {
+                if (!restoreCompleted) return
+                activeSaveJob?.cancel()
                 latestGeneration++
-                gen = latestGeneration
-            }
-            val snapshot = MediaStateHolder.captureSessionSnapshot()
-            activeSaveJob = ioScope.launch {
-                writeSnapshotIfLatest(ctx, snapshot, gen, synchronous = false)
+                val gen = latestGeneration
+                val snapshot = MediaStateHolder.captureSessionSnapshot()
+                activeSaveJob = ioScope.launch {
+                    writeSnapshotIfLatest(ctx, snapshot, gen, synchronous = false)
+                }
             }
         } catch (t: Throwable) {
             Log.w(TAG, "flushSnapshotAsync error: ${t.message}")
@@ -148,13 +160,16 @@ object SessionStateStorage {
     fun flushSnapshot() {
         val ctx = appContext ?: return
         try {
-            activeSaveJob?.cancel()
             val gen: Long
+            val snapshot: PersistedSessionSnapshot
             synchronized(storageLock) {
+                if (!restoreCompleted) return
+                activeSaveJob?.cancel()
+                activeSaveJob = null
                 latestGeneration++
                 gen = latestGeneration
+                snapshot = MediaStateHolder.captureSessionSnapshot()
             }
-            val snapshot = MediaStateHolder.captureSessionSnapshot()
             writeSnapshotIfLatest(ctx, snapshot, gen, synchronous = true)
         } catch (t: Throwable) {
             Log.w(TAG, "flushSnapshot error: ${t.message}")
@@ -164,9 +179,11 @@ object SessionStateStorage {
     fun flushSnapshotForTest(context: Context) {
         val ctx = context.applicationContext
         appContext = ctx
-        activeSaveJob?.cancel()
         val gen: Long
         synchronized(storageLock) {
+            restoreCompleted = true
+            activeSaveJob?.cancel()
+            activeSaveJob = null
             latestGeneration++
             gen = latestGeneration
         }
@@ -267,7 +284,7 @@ object SessionStateStorage {
                     albumArtUrl = sanitizeHttpArtUrl(root.optString("albumArtUrl", "")),
                     durationMs = safeDuration,
                     progressMs = safeProgress,
-                    lyricsOffsetMs = root.optLong("lyricsOffsetMs", 0L).coerceIn(-10000L, 10000L),
+                    lyricsOffsetMs = root.optLong("lyricsOffsetMs", 0L).coerceIn(-MAX_OFFSET_MS, MAX_OFFSET_MS),
                     sourceAppName = root.optString("sourceAppName", ""),
                     sourcePackageName = root.optString("sourcePackageName", ""),
                     useNativeScript = root.optBoolean("useNativeScript", true),
@@ -311,7 +328,7 @@ object SessionStateStorage {
                 put("albumArtUrl", sanitizeHttpArtUrl(snapshot.albumArtUrl))
                 put("durationMs", snapshot.durationMs.coerceIn(0L, 86_400_000L))
                 put("progressMs", snapshot.progressMs.coerceAtLeast(0L))
-                put("lyricsOffsetMs", snapshot.lyricsOffsetMs.coerceIn(-10000L, 10000L))
+                put("lyricsOffsetMs", snapshot.lyricsOffsetMs.coerceIn(-MAX_OFFSET_MS, MAX_OFFSET_MS))
                 put("sourceAppName", snapshot.sourceAppName)
                 put("sourcePackageName", snapshot.sourcePackageName)
                 put("useNativeScript", snapshot.useNativeScript)
@@ -367,8 +384,9 @@ object SessionStateStorage {
     }
 
     fun clearSession(context: Context) {
-        activeSaveJob?.cancel()
         synchronized(storageLock) {
+            activeSaveJob?.cancel()
+            activeSaveJob = null
             latestGeneration++
             try {
                 context.applicationContext.getSharedPreferences(PREFS_SESSION, Context.MODE_PRIVATE)

@@ -13,20 +13,23 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
+import com.example.api.SharedHttpClient
 import com.example.util.DominantColorExtractor
 import com.example.util.DynamicAlbumPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Collections
 
 /**
@@ -200,20 +203,19 @@ object AlbumArtThemeManager {
 
         urlFetchJob?.cancel()
         urlFetchJob = scope.launch(Dispatchers.IO) {
-            var connection: HttpURLConnection? = null
             var loadedSuccessfully = false
+            val maxBytes = 4 * 1024 * 1024
             try {
-                val url = URL(cleanUrl)
-                connection = (url.openConnection() as? HttpURLConnection)?.apply {
-                    connectTimeout = 5500
-                    readTimeout = 5500
-                    instanceFollowRedirects = true
-                    doInput = true
-                    setRequestProperty("User-Agent", "AuraLyrics/2.0 (Android)")
-                    connect()
-                }
-                if (connection?.responseCode == HttpURLConnection.HTTP_OK) {
-                    val bytes = connection.inputStream.use { stream ->
+                val request = Request.Builder()
+                    .url(cleanUrl)
+                    .header("User-Agent", "AuraLyrics/2.0 (Android)")
+                    .build()
+                SharedHttpClient.executeCancellable(SharedHttpClient.metadataClient, request).use { response ->
+                    if (!response.isSuccessful) return@use
+                    val body = response.body ?: return@use
+                    val contentLength = body.contentLength()
+                    if (contentLength > maxBytes) return@use
+                    val bytes = body.byteStream().use { stream ->
                         val buffer = ByteArray(8192)
                         val out = ByteArrayOutputStream()
                         var total = 0
@@ -221,21 +223,32 @@ object AlbumArtThemeManager {
                             val read = stream.read(buffer)
                             if (read <= 0) break
                             total += read
-                            if (total > 4 * 1024 * 1024) break // Cap cover download at 4MB
+                            if (total > maxBytes) {
+                                return@use null // Abort oversized cover instead of truncating bytes
+                            }
                             out.write(buffer, 0, read)
                         }
                         out.toByteArray()
-                    }
+                    } ?: return@use
+                    if (!currentCoroutineContext().isActive) return@use
                     val bitmap = decodeSampledBitmapFromBytes(bytes, 300, 300)
                     if (bitmap != null && !bitmap.isRecycled) {
                         val scaled = if (bitmap.width > 300 || bitmap.height > 300) {
-                            Bitmap.createScaledBitmap(bitmap, 300, 300, true).also {
+                            val scale = 300f / maxOf(bitmap.width, bitmap.height).toFloat()
+                            val targetW = (bitmap.width * scale).toInt().coerceAtLeast(1)
+                            val targetH = (bitmap.height * scale).toInt().coerceAtLeast(1)
+                            Bitmap.createScaledBitmap(bitmap, targetW, targetH, true).also {
                                 if (it !== bitmap && !bitmap.isRecycled) bitmap.recycle()
                             }
                         } else {
                             bitmap
                         }
+                        if (!currentCoroutineContext().isActive) {
+                            if (!scaled.isRecycled) scaled.recycle()
+                            return@use
+                        }
                         val extracted = DominantColorExtractor.extractFromBitmap(scaled)
+                        if (!currentCoroutineContext().isActive) return@use
                         synchronized(paletteCacheLock) {
                             paletteCache[cacheKey] = extracted
                             bitmapCache[cacheKey] = scaled
@@ -251,13 +264,12 @@ object AlbumArtThemeManager {
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 // Keep the deterministic track palette if offline or URL unreachable
             } finally {
-                try {
-                    connection?.disconnect()
-                } catch (_: Throwable) {}
-                if (!loadedSuccessfully && onLoadFailed != null) {
+                if (!loadedSuccessfully && onLoadFailed != null && currentCoroutineContext().isActive) {
                     withContext(Dispatchers.Main) {
                         try { onLoadFailed() } catch (_: Throwable) {}
                     }

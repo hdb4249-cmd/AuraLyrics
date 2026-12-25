@@ -1,0 +1,147 @@
+Critical & High-Priority Bugs / Crash Risks
+A. Crash Risks
+Empty-range coerceIn crashes on narrow/split-screen/foldable windows
+FloatingOverlayService.kt (updateOverlayDimensions and OverlayContent LaunchedEffect):
+(widthDp * density).toInt().coerceIn((240 * density).toInt(), (screenWidth * 0.96f).toInt()) throws IllegalArgumentException if screenWidth * 0.96f < 240dp (split-screen, freeform, foldable cover displays)[24].
+FloatingOverlayService.kt (onCreate):
+initialBubbleY uses .coerceIn((80 * density).toInt(), (screenHeight - bubbleSizePx - (80 * density).toInt()).coerceAtLeast(0)) — crashes in short landscape/split-screen windows where the max is < 80dp (onConfigurationChanged already handles this safely)[24].
+AmbientBackgroundEffect.kt (PulseVisualizerAmbient):
+coerceIn(6f, w - 6f) and coerceIn(6f, h - 6f) crash if the Canvas is ever smaller than 12px during animated transitions (your other presets already do .coerceAtLeast(6f))[19].
+OutOfMemoryError risk decoding album art URIs (MediaNotificationListener.kt)
+In extractArtBitmapAndHttpUrl, BitmapFactory.decodeStream(stream) decodes content:// artwork at full original resolution (e.g., 4000×4000 = ~64 MB) before downscaling to 256px[4]. Use inJustDecodeBounds + inSampleSize (just like AlbumArtThemeManager.decodeSampledBitmapFromBytes already does)[15].
+AudioRecord concurrent read() / stop() / release() race (AudioCaptureService.kt)
+captureJob calls record.read(...) on Dispatchers.IO, while stopCaptureInternal() (callable from Main thread on ACTION_STOP_CAPTURE or onDestroy) calls audioRecord?.stop() and release() directly without synchronization or joining captureJob[12]. This can trigger native crashes or IllegalStateException. Guard audioRecord lifecycle with a dedicated lock and cancel/clean up inside a single owner (or synchronized(recordLock)).
+Incorrect SDK checks for startForeground service types
+FloatingOverlayService.kt: Passes ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE starting at Build.VERSION_CODES.Q (API 29)[24], even though SPECIAL_USE was added in API 34 (UPSIDE_DOWN_CAKE).
+AudioCaptureService.kt: Passes ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE starting at Build.VERSION_CODES.Q (API 29)[12], even though MICROPHONE was added in API 30 (R)[30].
+Both currently swallow exceptions via catch (_: Throwable) and fall back[12][24], which masks real errors (like a missing manifest permission/type that turns into a ForegroundServiceDidNotStartInTimeException on Android 14+). Gate SPECIAL_USE on UPSIDE_DOWN_CAKE and MICROPHONE on R, and log failures in the fallback.
+Binder-thread races & MediaController callback leaks (MediaNotificationListener.kt)
+onNotificationPosted runs on a Binder thread, yet inspectStatusBarNotification mutates MediaStateHolder and does a check-then-create on trackedControllers[mediaSessionToken] without putIfAbsent, so two back-to-back notifications can create two MediaController instances and leak one callback forever[4].
+onDestroy() does not remove activeSessionsListener from sessionManager and does not clear MediaStateHolder.onRefreshSessionsAction = null (only onListenerDisconnected() does), leaking the destroyed Service instance if Android tears it down without calling onListenerDisconnected() first[4].
+Also in handleActiveControllersUpdated, when bestController == null, onPlayPauseAction/onNextTrackAction/onPreviousTrackAction/onSeekToAction remain non-null, which keeps MediaStateHolder.isExternalStandaloneMode() returning false after all media sessions close[4][5].
+B. Functional / Data-Loss Bugs
+reSearchLyrics() silently drops fetched lyrics AND leaves the loading spinner stuck forever (MediaStateHolder.kt)
+reSearchLyrics() strips tags like (feat. ...), (Remix), - Remastered and passes cleanedTitle to fetchLyricsForCurrentTrack()[5].
+Inside fetchLyricsForCurrentTrack(), both the success check and the finally block require _currentTitle.value.trim().equals(targetTitle, ignoreCase = true)[5]. Because targetTitle was cleaned, it no longer equals _currentTitle.value, so fetched lyrics are discarded and _isLoadingLyrics stays true permanently[5]. Check only expectedEpoch == trackEpoch!
+Cold-start race can wipe the user's saved session (AuraLyricsApplication.kt, LyricsViewModel.kt, SessionStateStorage.kt)
+SessionStateStorage.initAndRestoreAsync(this) reads disk on Dispatchers.IO[1][31].
+Meanwhile, LyricsViewModel.init immediately calls MediaStateHolder.setWordByWordSync(...), setShowTranslation(...), and setShowMeaning(...) on the first Room emission, each calling SessionStateStorage.scheduleSave(immediate = true)[5][32].
+If Room emits before initAndRestoreAsync finishes reading, SessionStateStorage overwrites the saved session with blank title="" and empty lyrics=[][5][31][32]. Add a @Volatile private var restoreCompleted = false gate in SessionStateStorage so saves are ignored until restore completes (or merge only after restore).
+Silent lyricsOffset truncation (MediaStateHolder.kt vs SessionStateStorage.kt)
+MediaStateHolder and OffsetSyncController allow offsets in -15000L..15000L (±15s)[5][33].
+SessionStateStorage.readSnapshot() and writeSnapshot() clamp lyricsOffsetMs to -10000L..10000L (±10s)[31]. Any offset beyond ±10s is silently clipped after restart. Align both to 15000L.
+Non-media notifications can hijack the active song & trigger Auto-AOD (MediaNotificationListener.kt)
+In inspectStatusBarNotification, the fallback triggers whenever a package name contains substrings like "music", "player", "audio", "youtube", or "amazon" — even with no MediaSession.Token, no MediaStyle, and no CATEGORY_TRANSPORT — and unconditionally passes isPlaying = true[4]. An Amazon delivery alert or YouTube comment notification can overwrite the current track, clear lyrics, and launch LockScreenAodActivity if Auto-AOD is enabled[2][4]. Restrict the tokenless fallback to notifications with isMediaStyle || notification.category == Notification.CATEGORY_TRANSPORT (or FLAG_ONGOING_EVENT with media metadata).
+Auto-reopening SpotifyLyricsStage after ViewModel recreation (AudioRecognitionEngine.kt + AudioCaptureService.kt)
+consumeRecognitionSuccess() resets _state to Idle, without clearing AudioCaptureService.activeMatch[12][34]. If the Activity/ViewModel is recreated later (e.g., config change or process restart), the new AudioRecognitionEngine immediately collects the stale activeMatch and emits RecognitionState.Success, forcing SpotifyLyricsStage open unexpectedly[14][34]. Clear AudioCaptureService.activeMatch on dismissSuccess() / stopListening()[12][34].
+Audible rewind stutter when identifying a same-device song (AudioCaptureService.kt)
+In applyMatchedSongStatic(), MediaStateHolder.triggerSeekTo(offsetMs) is called even when preserveDeviceTransport == true[12]. Because offsetMs was read before resolveRealSameDeviceSong() waited on network requests, it sends a stale seekTo() back to Spotify/YouTube Music, jumping audio backward[12]. Only call triggerSeekTo when !preserveDeviceTransport.
+Stale captureJob/fallbackJob finally race (AudioCaptureService.kt)
+Both runInProcessCaptureFallback and startCaptureInternal reset _isCapturing.value = false unconditionally in finally (and startCaptureInternal calls stopSelf())[12]. If the user stops and immediately restarts capture, the cancelling coroutine's finally can overwrite the new session's _isCapturing = true and stop the service[12]. Guard cleanup with if (captureJob === coroutineContext[Job]) (and same for fallbackJob).
+forceRefreshLyrics() skips fallbacks and metadata (MediaStateHolder.kt)
+Unlike fetchLyricsForCurrentTrack(), forceRefreshLyrics() skips fetchLyricsWithMetadata, GeminiClient.fetchLyricsFromGemini (relaxed LRCLIB search), built-in catalog lookup, and ensureDurationCoversLyrics()[5]. Manual refresh can therefore come back empty on tracks where auto-fetch succeeds. Unify it to reuse the same resolution path.
+applySelectedCandidate() triggers a wasted network fetch (LyricsViewModel.kt)
+When no track is playing, it calls MediaStateHolder.updateFromNotification(..., sourceApp = "Manual Search") (which launches fetchLyricsForCurrentTrack), and then immediately calls applyCandidateLyrics() to cancel it[5][32]. Call MediaStateHolder.updatePlayback(..., preloadedLyrics = mappedLines) instead[5].
+3. Medium-Priority Reliability, Performance & Threading Issues
+Area	Issue	Safe Fix (Same Behavior)
+Network cancellation (LrcLibClient.kt, MusicMetadataAligner.kt)	Almost every HTTP helper catches Exception/Throwable without rethrowing CancellationException, and blocking OkHttp execute() calls don't abort on coroutine cancel[8][9]. Rapid track skips keep crawling through Tiers 1→5 in the background[8].	Rethrow CancellationException, use a cancellable Call helper (suspendCancellableCoroutine { it.invokeOnCancellation { call.cancel() } }), and share one base OkHttpClient (currently 3 separate pools exist across LrcLibClient, MusicMetadataAligner, and GeminiClient)[8][9][13].
+Slow lyrics load (LrcLibClient.kt)	fetchLyrics awaits both multiScriptDeferred and editorialMeaningDeferred before returning Tier 1A lyrics, and coroutineScope blocks even on emptyList()[8].	Cancel unused deferreds when returning empty, or apply a short timeout (e.g. withTimeoutOrNull) to optional enrichment so primary synced lyrics show immediately.
+Duplicate metadata lookup & ?? bug (LrcLibClient.kt)	fetchLyricsWithMetadata runs resolveAlignedMetadata, and Tier 5 inside fetchLyrics runs it a second time[8]. Also queryBetterOrBiniEndpoint appends "?" in both branches of if (separator.isNotEmpty())[8].	Pass pre-aligned metadata into fetchLyrics and check if (baseUrl.contains("?")) "&" else "?"[8].
+Cold-start Main-Thread blocking (LyricsDatabase.kt, AesGcmEndpointVault.kt)	LyricsDatabase.getDatabase() runs openHelper.writableDatabase + PRAGMA quick_check synchronously on the Main thread[35]. AudioRecognitionEngine.DEFAULT_CATALOG triggers AesGcmEndpointVault's 4,096-iteration PBKDF2 + 24 AES encryptions on the Main thread during LyricsViewModel init[11][32][34].	Cache decrypted strings inside AesGcmEndpointVault (so each unseal() doesn't redo AES-GCM on every HTTP call) and warm LyricsDatabase / DEFAULT_CATALOG lazily off the Main thread[11][35].
+33 Hz full-screen recomposition (SpotifyLyricsStage.kt, LyricsMainScreen.kt)	playbackProgress updates every 30ms and is collected at the top of SpotifyLyricsStage (and LyricsMainScreen), recomposing the whole tree—including LazyColumn and calling line.toTimedLine(useNativeScript) on every visible line—33 times/sec[5][14][17].	Remember remember(line, useNativeScript) { line.toTimedLine(useNativeScript) } and push playbackProgress collection down into only the active WordByWordLyricLine and seek slider.
+Redundant animation loops (EffectMotionEngine.kt, SpotifyLyricsStage.kt)	KaraokeStageCanvas, CanvasScreensaver, and AmbientBackgroundEffect each create their own rememberEffectMotionState() (3 separate withFrameNanos loops + combine collectors)[17][19][20][21][23].	Hoist one rememberEffectMotionState() in SpotifyLyricsStage and pass it into all three layers. Also reuse remembered Path objects inside AudioWaveformVisualizer instead of allocating every frame[22].
+Unicode / Devanagari sweep glitch (WordByWordLyricLine.kt)	wordStr.substring(sungChars, sungChars + 1) splits UTF-16 surrogate pairs (emojis) and Devanagari combining matras mid-cluster, causing `` glyphs or broken shaping during word sweep[18].	Snap sungChars to grapheme cluster boundaries using java.text.BreakIterator.getCharacterInstance()[18].
+Non-square album art squashing (AlbumArtThemeManager.kt)	Bitmap.createScaledBitmap(bitmap, 300, 300, true) stretches 16:9 YouTube Music thumbnails into squares before returning them via onBitmapLoaded[15]. Also HttpURLConnection doesn't disconnect on coroutine cancel[15].	Scale proportionally keeping aspect ratio (max side 300px) and tie connection.disconnect() to cancellation[15].
+Receiver double-registration race (SystemAodSyncManager.kt, AodLockscreenManager)	Both AuraLyricsApplication.onCreate (Main) and MainActivity.onCreate (Dispatchers.IO) call ensureRegistered / init, and isReceiverRegistered isn't synchronized—allowing duplicate receiver registration[1][2][3][26]. Also detectDeviceAodCapability queries "aod_mode" twice (samsungAod & xiaomiAod), and resolveAodBrightness invokes it on Main thread inside Compose remember[25][26].	Guard registration with @Synchronized / lock, remove duplicate "aod_mode" query, and cache/read deviceAodCapabilityFlow.value in resolveAodBrightness[26].
+Auto-AOD debounce gap (LyricsDreamService.kt)	launchLockScreenAodIfAllowed only checks LAUNCH_DEBOUNCE_MS when _isAutoAodActivityActive.value is already true, so two rapid triggers before onStart() can launch LockScreenAodActivity twice[2]. Also wrap DreamService.finish() in try/catch.	Check (nowElapsed - lastAutoLaunchElapsedMs) < LAUNCH_DEBOUNCE_MS unconditionally before startActivity[2].
+Offline sign-in edge case (AccountRepository.kt)	If get(Source.SERVER) fails offline and local cache is empty, get() returns !snapshot.exists(), causing set(initialPayload) on an existing Pro account (which Firestore rules reject on reconnect as PERMISSION_DENIED)[28][29].	Only run docRef.set(initialPayload) when !snapshot.metadata.isFromCache (confirmed missing on server), or surface offline retry instead.
+Redundant writes & state drift (LyricsViewModel.kt, Repository.kt, SessionStateStorage.kt)	LyricsViewModel calls invalidateLyricsCache / deleteCachedLyrics 3 times on refresh[7][32][36]; useNativeScriptLyrics.drop(1) double-remaps lyrics already updated in MediaStateHolder[5][32]; SessionStateStorage.activeSaveJob & lastPeriodicSaveElapsedMs aren't inside storageLock[31]; default screenSaver differs between Entities.kt ("Neon Audio Waveform") and Repository.kt ("Purple Aurora Waves")[36][37].	Keep activeSaveJob inside storageLock, align Repository default screenSaver with UserSettingsEntity, drop duplicate cache deletes and redundant useNativeScriptLyrics collector.
+AuthCoordinator.kt	Wraps activity in MutableContextWrapper(activity) before calling credentialManager.getCredential(...)[27].	Pass activity directly so Credential Manager reliably recognizes the Activity instance on all OEMs.
+Missing Devanagari chars (SyncedLyricLine.kt)	DEVANAGARI_PHONEME_TABLE omits a few common codepoints (ङ, ञ, ळ, ॐ, ऑ, ॉ, ऍ, ॅ), dropping them during transliteration[38].	Add those entries to the lookup table.
+Minor cleanup	OffsetSyncController.kt declares unused isExpanded state[33]; MediaStateHolder.coverFetchJob and lastProcessedArtKey are touched outside stateLock[5]; LyricsMainScreen.kt uses System.currentTimeMillis() instead of SystemClock.elapsedRealtime() for micPromptLaunchedAtMs[14].	Clean up locking and switch to elapsedRealtime().
+4. Security, Privacy & Play Store Release Checks
+Out-of-sync Privacy Policy (Play Store rejection risk):
+PrivacyPolicyDialog.kt accurately states that ambient audio clips are sent to AudD[39], matching GeminiClient.kt[13].
+However, PRIVACY_POLICY.md and PRODUCTION_READY_CHECKLIST.md still state that audio is processed by Google Firebase AI Logic (firebase-ai is commented out in app/build.gradle.kts)[40][41][42]. Update PRIVACY_POLICY.md (and your hosted URL + Play Data Safety form) so it matches the actual code 100%, and standardize the app name (AuraLyrics instead of Lyrics Sync).
+Hardcoded public AudD "test" token (GeminiClient.kt):
+DEFAULT_FREE_AUDD_TOKEN = "test" is shared/rate-limited and frequently hits quota errors (900/901) in production[13]. Keep it if you want zero-cost testing, or move a real token behind a thin server proxy (never hardcoded directly in the APK) when ready to scale.
+debug.keystore.base64 in repo root:
+Avoid committing signing keystores (even debug ones) to a public GitHub repo. Rotate/remove it and keep it in CI secrets only.
+firebase-appcheck-debug in implementation (app/build.gradle.kts):
+It is currently bundled into release APKs alongside firebase-appcheck-recaptcha[40]. Move it to debugImplementation with tiny src/debug and src/release configureAppCheck() helpers.
+Honest note on AesGcmEndpointVault & CodeIntegrityShield:
+Both the key shards, salt, and XOR mask live inside the same APK[11], and CodeIntegrityShield.verifyIntegrity() currently always returns true[43]. That's fine as lightweight obfuscation against casual strings inspection, just don't rely on either for storing genuine API secrets.
+Informational note (kept unchanged):
+SyncedLyricLine.deriveTranslation() / derivePoeticMeaning() synthesize generic mood text when an API line lacks a real translation/meaning[38]. Leaving this alone preserves exact current functionality—just worth being aware of if users ever ask why two songs with "raat" display the same English line.
+5. Drop-In Fixes for the Highest-Impact Bugs
+These changes strictly preserve every existing feature and behavior:
+Fix 1: Prevent reSearchLyrics() from discarding lyrics & hanging spinner (MediaStateHolder.kt)
+Kotlin
+// Inside fetchLyricsForCurrentTrack(...), replace the title-equality check with epoch-only:
+if (expectedEpoch == trackEpoch) {
+    // ... apply finalList / metaResult / scheduleSave
+}
+// ... and in the finally block:
+} finally {
+    if (expectedEpoch == trackEpoch) {
+        _isLoadingLyrics.value = false
+    }
+}
+(Prevents cleaned queries like stripping (Remix) or (feat. ...) from throwing away results and leaving _isLoadingLyrics = true forever[5].)
+Fix 2: Safe coerceIn & API-level checks (FloatingOverlayService.kt & AudioCaptureService.kt)
+Kotlin
+// FloatingOverlayService.kt — onCreate()
+val minBubbleY = (80 * density).toInt()
+val maxBubbleY = (screenHeight - bubbleSizePx - minBubbleY).coerceAtLeast(minBubbleY)
+val initialBubbleY = (screenHeight - twoInchesPx - bubbleSizePx).coerceIn(minBubbleY, maxBubbleY)
+
+// FloatingOverlayService.kt — updateOverlayDimensions() AND OverlayContent LaunchedEffect
+val maxWidthPx = (screenWidth * 0.96f).toInt().coerceAtLeast(1)
+val minWidthPx = (240 * density).toInt().coerceAtMost(maxWidthPx)
+val widthPx = (widthDp * density).toInt().coerceIn(minWidthPx, maxWidthPx)
+
+// FloatingOverlayService.kt — startForegroundNotification()
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+    startForeground(FOREGROUND_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+} else {
+    startForeground(FOREGROUND_NOTIFICATION_ID, notification)
+}
+
+// AudioCaptureService.kt — startForegroundNotification()
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPerm) {
+    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+} else {
+    startForeground(NOTIFICATION_ID, notification)
+}
+(Also apply val maxX = (w - 6f).coerceAtLeast(6f) and val maxY = (h - 6f).coerceAtLeast(6f) in PulseVisualizerAmbient[19].)
+Fix 3: Cold-start restore gate & ±15s offset parity (SessionStateStorage.kt)
+Kotlin
+(And replace -10000L, 10000L with -MAX_OFFSET_MS, MAX_OFFSET_MS in both readSnapshot and writeSnapshot[31].)
+Fix 4: Prevent MediaNotificationListener leaks, duplicate callbacks & notification hijacking
+Kotlin
+Fix 5: Sampled bitmap decode (MediaNotificationListener.kt)
+Replace BitmapFactory.decodeStream(stream) with a two-pass decode (inJustDecodeBounds = true → calculate inSampleSize for maxDim = 256 → decode) to prevent 60+ MB spikes on high-res album art URIs[4].
+Fix 6: Stop stale SpotifyLyricsStage auto-open & rewind stutter (AudioCaptureService.kt + AudioRecognitionEngine.kt)
+Kotlin
+// AudioCaptureService.kt companion
+fun clearActiveMatch() {
+    _activeMatch.value = null
+}
+// Inside applyMatchedSongStatic(...)
+if (!preserveDeviceTransport) {
+    MediaStateHolder.triggerSeekTo(offsetMs.coerceAtLeast(0L))
+}
+
+// AudioRecognitionEngine.kt
+fun dismissSuccess() {
+    AudioCaptureService.clearActiveMatch()
+    if (_state.value is RecognitionState.Success) {
+        _state.value = RecognitionState.Idle
+    }
+}
+6. Things to Verify Manually (Couldn't Read Directly)
+If you paste these files here, I can complete the remaining audit:
+app/src/main/AndroidManifest.xml — verify FOREGROUND_SERVICE_SPECIAL_USE (with <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" .../>), FOREGROUND_SERVICE_MICROPHONE, exported flags, and targetSdk = 36 compliance.
+app/src/main/res/raw/keep.xml, backup_rules.xml, data_extraction_rules.xml, and dream_info.xml.
+Bottom half of LyricsMainScreen.kt — especially FullscreenAodScreen (confirm SystemAodSyncManager.acquireAodSensors() / releaseAodSensors() are paired in a DisposableEffect and check OverlayTab/SettingsTab/AodTab for any state or recomposition issues).
+Bottom halves of LrcLibClient.kt and FloatingOverlayService.kt — especially parseLrcText, parseTtmlDocument, and the expanded floating panel's LazyColumn/settings UI.

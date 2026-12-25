@@ -139,10 +139,11 @@ fun WordByWordLyricLine(
                                 val duration = (tw.endMs - tw.startMs).coerceAtLeast(1)
                                 val fraction = ((currentProgressMs - tw.startMs).toFloat() / duration.toFloat()).coerceIn(0f, 1f)
 
-                                if (wordStr.length > 1) {
-                                    val sungChars = (fraction * wordStr.length).toInt().coerceIn(0, wordStr.length)
-                                    if (sungChars > 0) {
-                                        // Sung characters in active word transition to bright white with primary aura
+                                val clusters = splitGraphemeClusters(wordStr)
+                                if (clusters.size > 1) {
+                                    val sungCount = (fraction * clusters.size).toInt().coerceIn(0, clusters.size)
+                                    if (sungCount > 0) {
+                                        // Sung graphemes in active word transition to bright white with primary aura
                                         withStyle(
                                             SpanStyle(
                                                 color = effectiveWhite,
@@ -150,11 +151,13 @@ fun WordByWordLyricLine(
                                                 shadow = if (allowGlow) Shadow(color = effectivePrimary.copy(alpha = 0.85f), blurRadius = 8f) else null
                                             )
                                         ) {
-                                            append(wordStr.substring(0, sungChars))
+                                            for (ci in 0 until sungCount) {
+                                                append(clusters[ci])
+                                            }
                                         }
                                     }
-                                    if (sungChars < wordStr.length) {
-                                        // Active sweeping character
+                                    if (sungCount < clusters.size) {
+                                        // Active sweeping grapheme cluster
                                         withStyle(
                                             SpanStyle(
                                                 color = effectivePrimary,
@@ -162,10 +165,10 @@ fun WordByWordLyricLine(
                                                 shadow = if (allowGlow) Shadow(color = effectivePrimary, blurRadius = 10f) else null
                                             )
                                         ) {
-                                            append(wordStr.substring(sungChars, sungChars + 1))
+                                            append(clusters[sungCount])
                                         }
-                                        if (sungChars + 1 < wordStr.length) {
-                                            // Remaining characters in active word
+                                        if (sungCount + 1 < clusters.size) {
+                                            // Remaining graphemes in active word
                                             withStyle(
                                                 SpanStyle(
                                                     color = effectivePrimary.copy(alpha = 0.70f),
@@ -173,7 +176,9 @@ fun WordByWordLyricLine(
                                                     shadow = if (allowGlow) Shadow(color = effectivePrimary.copy(alpha = 0.40f), blurRadius = 4f) else null
                                                 )
                                             ) {
-                                                append(wordStr.substring(sungChars + 1))
+                                                for (ci in sungCount + 1 until clusters.size) {
+                                                    append(clusters[ci])
+                                                }
                                             }
                                         }
                                     }
@@ -256,3 +261,20 @@ fun WordByWordLyricLine(
         }
     }
 }
+
+internal fun splitGraphemeClusters(text: String): List<String> {
+    if (text.isEmpty()) return emptyList()
+    if (text.length == 1) return listOf(text)
+    val iterator = java.text.BreakIterator.getCharacterInstance()
+    iterator.setText(text)
+    val result = ArrayList<String>(text.length)
+    var start = iterator.first()
+    var end = iterator.next()
+    while (end != java.text.BreakIterator.DONE) {
+        result.add(text.substring(start, end))
+        start = end
+        end = iterator.next()
+    }
+    return result
+}
+

@@ -127,6 +127,7 @@ class FloatingOverlayService : Service() {
     private var lifecycleOwnerInstance: MyLifecycleOwner? = null
 
     companion object {
+        private const val TAG = "FloatingOverlayService"
         const val FOREGROUND_NOTIFICATION_ID = 505
         const val CHANNEL_ID = "floating_lyrics_foreground_channel"
         const val ACTION_UNLOCK = "com.example.service.ACTION_UNLOCK"
@@ -139,6 +140,28 @@ class FloatingOverlayService : Service() {
         const val PREFS_NAME = "floating_overlay_prefs"
         const val KEY_LOCK_HINT_COUNT = "lock_hint_count"
         const val MAX_LOCK_HINTS = 6 // Show notification 5-8 times when app is new, then cease
+
+        internal fun computeSafeBubbleY(
+            preferredY: Int,
+            screenHeight: Int,
+            bubbleSizePx: Int,
+            minMarginPx: Int
+        ): Int {
+            val maxPossible = (screenHeight - bubbleSizePx).coerceAtLeast(0)
+            val safeMin = minMarginPx.coerceIn(0, maxPossible)
+            val safeMax = (screenHeight - bubbleSizePx - safeMin).coerceAtLeast(safeMin)
+            return preferredY.coerceIn(safeMin, safeMax)
+        }
+
+        internal fun computeSafeOverlayWidthPx(
+            requestedWidthDp: Float,
+            density: Float,
+            screenWidth: Int
+        ): Int {
+            val maxWidthPx = (screenWidth * 0.96f).toInt().coerceAtLeast(1)
+            val minWidthPx = (240f * density).toInt().coerceAtMost(maxWidthPx)
+            return (requestedWidthDp * density).toInt().coerceIn(minWidthPx, maxWidthPx)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -205,7 +228,12 @@ class FloatingOverlayService : Service() {
         val twoInchesPx = (resources.displayMetrics.ydpi * 2.0f).takeIf { it in 200f..900f }?.toInt()
             ?: (320 * density).toInt()
         val initialBubbleX = (screenWidth - bubbleSizePx - (16 * density).toInt()).coerceAtLeast(0)
-        val initialBubbleY = (screenHeight - twoInchesPx - bubbleSizePx).coerceIn((80 * density).toInt(), (screenHeight - bubbleSizePx - (80 * density).toInt()).coerceAtLeast(0))
+        val initialBubbleY = computeSafeBubbleY(
+            preferredY = screenHeight - twoInchesPx - bubbleSizePx,
+            screenHeight = screenHeight,
+            bubbleSizePx = bubbleSizePx,
+            minMarginPx = (80 * density).toInt()
+        )
 
         composeView = ComposeView(this).apply {
             setContent {
@@ -303,7 +331,7 @@ class FloatingOverlayService : Service() {
     private fun startForegroundNotification() {
         val notification = buildForegroundNotification()
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 startForeground(
                     FOREGROUND_NOTIFICATION_ID,
                     notification,
@@ -312,10 +340,13 @@ class FloatingOverlayService : Service() {
             } else {
                 startForeground(FOREGROUND_NOTIFICATION_ID, notification)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            android.util.Log.e(TAG, "Failed to start foreground notification with special use type", t)
             try {
                 startForeground(FOREGROUND_NOTIFICATION_ID, notification)
-            } catch (_: Throwable) {}
+            } catch (fallback: Throwable) {
+                android.util.Log.e(TAG, "Failed to start fallback foreground notification", fallback)
+            }
         }
     }
 
@@ -617,7 +648,11 @@ class FloatingOverlayService : Service() {
             params.width = (68 * density).toInt()
             params.height = (68 * density).toInt()
         } else {
-            val widthPx = (widthDp * density).toInt().coerceIn((240 * density).toInt(), (screenWidth * 0.96f).toInt())
+            val widthPx = computeSafeOverlayWidthPx(
+                requestedWidthDp = widthDp,
+                density = density,
+                screenWidth = screenWidth
+            )
             params.width = widthPx
             params.height = WindowManager.LayoutParams.WRAP_CONTENT
             // Keep expanded popup within horizontal screen bounds
@@ -791,7 +826,11 @@ class FloatingOverlayService : Service() {
                 offsetX = params.x.toFloat()
                 offsetY = params.y.toFloat()
             } else {
-                val widthPx = (customWidthDp * density).toInt().coerceIn((240 * density).toInt(), (screenWidth * 0.96f).toInt())
+                val widthPx = computeSafeOverlayWidthPx(
+                    requestedWidthDp = customWidthDp,
+                    density = density,
+                    screenWidth = screenWidth
+                )
                 val centeredX = ((screenWidth - widthPx) / 2).coerceAtLeast(0)
                 if (params.x + widthPx > screenWidth) {
                     params.x = centeredX

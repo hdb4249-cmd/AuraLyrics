@@ -17,7 +17,11 @@ const {
 } = require("firebase/firestore");
 
 const PROJECT_ID = "gen-lang-client-0728145388";
-const DATABASE_ID = "ai-studio-android-auralyri-8ef3baa8-388f-4467-a9e1-7825895bf4ec";
+const firebaseConfig = JSON.parse(fs.readFileSync("firebase.json", "utf8"));
+const DATABASE_ID =
+  process.env.FIRESTORE_DATABASE_ID ||
+  firebaseConfig.firestore?.[0]?.database ||
+  "(default)";
 
 let testEnv;
 

@@ -217,6 +217,7 @@ class AudioRecognitionEngine(private val context: Context) {
     }
 
     fun dismissSuccess() {
+        AudioCaptureService.clearActiveMatch()
         if (_state.value is RecognitionState.Success) {
             _state.value = RecognitionState.Idle
         }
@@ -224,6 +225,7 @@ class AudioRecognitionEngine(private val context: Context) {
 
     fun stopListening() {
         cancelledByUser = true
+        AudioCaptureService.clearActiveMatch()
         AudioCaptureService.stopCapture(context)
         _isRecording.value = false
         _state.value = RecognitionState.Idle

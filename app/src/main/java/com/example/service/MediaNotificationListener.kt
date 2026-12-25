@@ -173,9 +173,28 @@ class MediaNotificationListener : NotificationListenerService() {
             if (artBitmap == null && needArt && rawUri.startsWith("content://", ignoreCase = true)) {
                 artBitmap = try {
                     val uri = android.net.Uri.parse(rawUri)
+                    val maxDim = 256
+                    val boundsOptions = android.graphics.BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
                     context.contentResolver.openInputStream(uri)?.use { stream ->
-                        val decoded = android.graphics.BitmapFactory.decodeStream(stream)
-                        val downscaled = extractDownscaledBitmap(decoded)
+                        android.graphics.BitmapFactory.decodeStream(stream, null, boundsOptions)
+                    }
+                    var sampleSize = 1
+                    val outW = boundsOptions.outWidth
+                    val outH = boundsOptions.outHeight
+                    if (outW > 0 && outH > 0) {
+                        while ((outW / sampleSize) > maxDim * 2 || (outH / sampleSize) > maxDim * 2) {
+                            sampleSize *= 2
+                        }
+                    }
+                    val decodeOptions = android.graphics.BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val decoded = android.graphics.BitmapFactory.decodeStream(stream, null, decodeOptions)
+                        val downscaled = extractDownscaledBitmap(decoded, maxDim = maxDim)
                         if (decoded != null && decoded !== downscaled && !decoded.isRecycled) {
                             decoded.recycle()
                         }
@@ -352,6 +371,21 @@ class MediaNotificationListener : NotificationListenerService() {
         }
     }
 
+    private fun clearTransportCallbacks() {
+        MediaStateHolder.onPlayPauseAction = null
+        MediaStateHolder.onNextTrackAction = null
+        MediaStateHolder.onPreviousTrackAction = null
+        MediaStateHolder.onSeekToAction = null
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         if (instance === this) {
@@ -360,6 +394,7 @@ class MediaNotificationListener : NotificationListenerService() {
         Log.d(TAG, "NotificationListenerService disconnected")
         MediaStateHolder.setListenerConnectionState(connected = false, activeSessions = 0)
         MediaStateHolder.onRefreshSessionsAction = null
+        clearTransportCallbacks()
         try {
             sessionManager?.removeOnActiveSessionsChangedListener(activeSessionsListener)
         } catch (e: Exception) {
@@ -373,6 +408,13 @@ class MediaNotificationListener : NotificationListenerService() {
         if (instance === this) {
             instance = null
         }
+        try {
+            sessionManager?.removeOnActiveSessionsChangedListener(activeSessionsListener)
+        } catch (_: Exception) {
+            // Ignored
+        }
+        MediaStateHolder.onRefreshSessionsAction = null
+        clearTransportCallbacks()
         super.onDestroy()
         clearTrackedControllers()
         pollingJob?.cancel()
@@ -464,6 +506,7 @@ class MediaNotificationListener : NotificationListenerService() {
             activeController = null
             pollingJob?.cancel()
             pollingJob = null
+            clearTransportCallbacks()
             if (!MediaStateHolder.isExternalAudioSessionActive() && MediaStateHolder.isPlaying.value) {
                 MediaStateHolder.setPlaying(false)
             }
@@ -527,8 +570,11 @@ class MediaNotificationListener : NotificationListenerService() {
                         pollingJob?.cancel()
                         pollingJob = null
                         if (!MediaStateHolder.isExternalAudioSessionActive()) {
-                            if (trackedControllers.isEmpty() && MediaStateHolder.isPlaying.value) {
-                                MediaStateHolder.setPlaying(false)
+                            if (trackedControllers.isEmpty()) {
+                                clearTransportCallbacks()
+                                if (MediaStateHolder.isPlaying.value) {
+                                    MediaStateHolder.setPlaying(false)
+                                }
                             }
                             refreshActiveMediaSessions()
                         }
@@ -750,33 +796,18 @@ class MediaNotificationListener : NotificationListenerService() {
         val isMediaStyle = template.contains("MediaStyle", ignoreCase = true) ||
                 extras?.containsKey(Notification.EXTRA_MEDIA_SESSION) == true ||
                 extras?.containsKey("android.mediaSession") == true
+        val isTransport = statusBarNotification.notification.category == Notification.CATEGORY_TRANSPORT
+        val isOngoing = (statusBarNotification.notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        val hasMediaMetadataExtras = extras?.containsKey(Notification.EXTRA_TITLE) == true &&
+                (extras.containsKey(Notification.EXTRA_TEXT) || extras.containsKey(Notification.EXTRA_SUB_TEXT)) &&
+                extras.containsKey(Notification.EXTRA_LARGE_ICON)
 
-        val isMediaApp = mediaSessionToken != null ||
+        val isMediaNotification = mediaSessionToken != null ||
                 isMediaStyle ||
-                statusBarNotification.notification.category == Notification.CATEGORY_TRANSPORT ||
-                pkgName.contains("spotify", ignoreCase = true) ||
-                pkgName.contains("music", ignoreCase = true) ||
-                pkgName.contains("player", ignoreCase = true) ||
-                pkgName.contains("audio", ignoreCase = true) ||
-                pkgName.contains("youtube", ignoreCase = true) ||
-                pkgName.contains("deezer", ignoreCase = true) ||
-                pkgName.contains("soundcloud", ignoreCase = true) ||
-                pkgName.contains("tidal", ignoreCase = true) ||
-                pkgName.contains("pandora", ignoreCase = true) ||
-                pkgName.contains("amazon", ignoreCase = true) ||
-                pkgName.contains("apple", ignoreCase = true) ||
-                pkgName.contains("vlc", ignoreCase = true) ||
-                pkgName.contains("poweramp", ignoreCase = true) ||
-                pkgName.contains("gaana", ignoreCase = true) ||
-                pkgName.contains("jiosaavn", ignoreCase = true) ||
-                pkgName.contains("wynk", ignoreCase = true) ||
-                pkgName.contains("resso", ignoreCase = true) ||
-                pkgName.contains("musicolet", ignoreCase = true) ||
-                pkgName.contains("blackplayer", ignoreCase = true) ||
-                pkgName.contains("retro", ignoreCase = true) ||
-                pkgName.contains("bandcamp", ignoreCase = true)
+                isTransport ||
+                (isOngoing && hasMediaMetadataExtras && statusBarNotification.notification.actions?.isNotEmpty() == true)
 
-        if (!isMediaApp) return
+        if (!isMediaNotification) return
 
         val notifTitle = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
             ?: extras?.getCharSequence("android.title")?.toString() ?: ""
@@ -796,46 +827,67 @@ class MediaNotificationListener : NotificationListenerService() {
 
         if (mediaSessionToken != null) {
             try {
-                val controller = trackedControllers[mediaSessionToken]?.first ?: MediaController(this, mediaSessionToken).also { ctrl ->
-                    val cb = createControllerCallback(ctrl)
-                    ctrl.registerCallback(cb, mainHandler)
-                    trackedControllers[mediaSessionToken] = Pair(ctrl, cb)
-                    MediaStateHolder.setActiveSessionCount(trackedControllers.size)
+                val existingPair = trackedControllers[mediaSessionToken]
+                val controller = if (existingPair != null) {
+                    existingPair.first
+                } else {
+                    val created = MediaController(this, mediaSessionToken)
+                    val cb = createControllerCallback(created)
+                    val prior = trackedControllers.putIfAbsent(mediaSessionToken, Pair(created, cb))
+                    if (prior != null) {
+                        prior.first
+                    } else {
+                        try {
+                            created.registerCallback(cb, mainHandler)
+                        } catch (regErr: Exception) {
+                            trackedControllers.remove(mediaSessionToken)
+                            throw regErr
+                        }
+                        runOnMain { MediaStateHolder.setActiveSessionCount(trackedControllers.size) }
+                        created
+                    }
                 }
                 val isCtrlPlaying = try { controller.playbackState?.state == PlaybackState.STATE_PLAYING } catch (_: Throwable) { false }
                 if (MediaStateHolder.isExternalAudioSessionActive() && !isCtrlPlaying) {
                     return
                 }
-                promoteToActiveController(controller)
-                syncControllerToMediaState(
-                    controller = controller,
-                    fallbackTitle = notifTitle,
-                    fallbackArtist = notifArtist,
-                    fallbackAlbum = notifAlbum,
-                    fallbackIcon = largeIconBitmap
-                )
+                runOnMain {
+                    promoteToActiveController(controller)
+                    syncControllerToMediaState(
+                        controller = controller,
+                        fallbackTitle = notifTitle,
+                        fallbackArtist = notifArtist,
+                        fallbackAlbum = notifAlbum,
+                        fallbackIcon = largeIconBitmap
+                    )
+                }
                 return
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to bind MediaController from notification token", e)
             }
         }
 
-        // Fallback if notification had no MediaSession.Token
-        if (notifTitle.isNotBlank() && !MediaStateHolder.isExternalAudioSessionActive()) {
+        // Fallback if notification had no MediaSession.Token: strictly require real media cues
+        val allowTokenlessFallback = isMediaStyle || isTransport || (isOngoing && hasMediaMetadataExtras)
+        if (allowTokenlessFallback && notifTitle.isNotBlank() && !MediaStateHolder.isExternalAudioSessionActive()) {
             val appName = resolveAppName(pkgName)
             val cleanArtist = if (notifArtist.isBlank()) "" else notifArtist
-            MediaStateHolder.updateFromNotification(
-                title = notifTitle.trim(),
-                artist = cleanArtist.trim(),
-                album = notifAlbum.trim(),
-                position = MediaStateHolder.playbackProgress.value,
-                isPlaying = true,
-                receivedDuration = 0L,
-                artBitmap = largeIconBitmap,
-                speed = 1.0f,
-                sourceApp = appName,
-                sourcePackage = pkgName
-            )
+            runOnMain {
+                if (!MediaStateHolder.isExternalAudioSessionActive()) {
+                    MediaStateHolder.updateFromNotification(
+                        title = notifTitle.trim(),
+                        artist = cleanArtist.trim(),
+                        album = notifAlbum.trim(),
+                        position = MediaStateHolder.playbackProgress.value,
+                        isPlaying = true,
+                        receivedDuration = 0L,
+                        artBitmap = largeIconBitmap,
+                        speed = 1.0f,
+                        sourceApp = appName,
+                        sourcePackage = pkgName
+                    )
+                }
+            }
         }
     }
 

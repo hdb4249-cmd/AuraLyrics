@@ -4,6 +4,7 @@ import android.util.Log
 import com.example.data.TimedLine
 import com.example.security.AesGcmEndpointVault
 import com.example.security.AesGcmEndpointVault.EndpointId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -12,7 +13,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 data class AlignedTrackMetadata(
@@ -70,10 +70,7 @@ object MusicMetadataAligner {
         "karaoke", "tribute", "originally performed", "made famous", "ringtone", "8-bit"
     )
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient get() = SharedHttpClient.metadataClient
 
     /**
      * Queries iTunes, Deezer, and MusicBrainz in parallel to verify and align exact
@@ -431,6 +428,8 @@ object MusicMetadataAligner {
                 }
                 out
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Throwable) {
             Log.w(TAG, "iTunes query skipped: ${e.message}")
             emptyList()
@@ -479,6 +478,8 @@ object MusicMetadataAligner {
                 }
                 out
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Throwable) {
             Log.w(TAG, "Deezer query skipped: ${e.message}")
             emptyList()
@@ -537,6 +538,8 @@ object MusicMetadataAligner {
                 }
                 out
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Throwable) {
             Log.w(TAG, "MusicBrainz query skipped: ${e.message}")
             emptyList()

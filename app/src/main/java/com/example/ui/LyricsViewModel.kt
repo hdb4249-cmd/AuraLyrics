@@ -330,14 +330,6 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         }
-        viewModelScope.launch {
-            useNativeScriptLyrics.drop(1).collect { useNative ->
-                val lines = _multiScriptLyrics.value
-                if (lines.isNotEmpty() && MediaStateHolder.currentTitle.value.isNotBlank()) {
-                    MediaStateHolder.setLyricsList(lines.map { it.toTimedLine(useNative) })
-                }
-            }
-        }
     }
 
     fun matchSpecificRecognizedSong(index: Int) {
@@ -362,9 +354,7 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
         val title = currentTitle.value
         val artist = currentArtist.value
         viewModelScope.launch(Dispatchers.IO) {
-            val songKey = "${artist.trim().lowercase()} - ${title.trim().lowercase()}"
             try {
-                database.lyricsDao().deleteCachedLyrics(songKey)
                 repository.invalidateLyricsCache(artist, title)
             } catch (e: Exception) {
                 android.util.Log.w("LyricsViewModel", "Cache invalidation error: ${e.message}")
@@ -626,19 +616,18 @@ class LyricsViewModel(application: Application) : AndroidViewModel(application) 
                 (MediaStateHolder.isExternalStandaloneMode() && !candidate.title.trim().equals(currentT, ignoreCase = true))
 
             if (shouldLoadAsNewExternalTrack && candidate.title.isNotBlank()) {
-                MediaStateHolder.updateFromNotification(
+                MediaStateHolder.updatePlayback(
                     title = candidate.title.trim(),
                     artist = candidate.artist.trim(),
-                    album = candidate.album.trim(),
-                    position = 0L,
-                    isPlaying = true,
-                    receivedDuration = targetDurationMs,
-                    sourceApp = "Manual Search",
-                    sourcePackage = ""
+                    lengthMs = targetDurationMs,
+                    sourceLabel = "Manual Search",
+                    preloadedLyrics = mappedLines
                 )
+                _multiScriptLyrics.value = syncedMulti
+            } else {
+                _multiScriptLyrics.value = syncedMulti
+                MediaStateHolder.applyCandidateLyrics(mappedLines)
             }
-            _multiScriptLyrics.value = syncedMulti
-            MediaStateHolder.applyCandidateLyrics(mappedLines)
             if (MediaStateHolder.isExternalStandaloneMode()) {
                 MediaStateHolder.setPlaying(true)
             }

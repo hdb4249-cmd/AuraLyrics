@@ -636,27 +636,26 @@ object MediaStateHolder {
             fetchLyricsForCurrentTrack(cleanArtist, cleanTitle, effectiveDuration / 1000L)
         }
         if (shouldFetchCoverUrl) {
-            val trackSig = "$cleanArtist::$cleanTitle"
-            coverFetchJob?.cancel()
-            coverFetchJob = scope.launch(Dispatchers.IO) {
-                val cover = sanitizeHttpArtUrl(
-                    try { LrcLibClient.fetchTrackCoverArt(cleanArtist, cleanTitle) } catch (_: Throwable) { "" }
-                )
-                if (expectedEpoch == trackEpoch && cover.isNotEmpty() &&
-                    "${_currentArtist.value.trim()}::${_currentTitle.value.trim()}".equals(trackSig, ignoreCase = true)
-                ) {
-                    _albumArtUrl.value = cover
-                    SessionStateStorage.scheduleSave(immediate = true)
-                    com.example.ui.theme.AlbumArtThemeManager.onAlbumArtUrlChanged(
-                        albumArtUrl = cover,
-                        title = cleanTitle,
-                        artist = cleanArtist,
-                        onBitmapLoaded = { loadedBmp ->
-                            if (expectedEpoch == trackEpoch) {
-                                processAlbumArtBitmap(loadedBmp)
-                            }
-                        }
+            synchronized(stateLock) {
+                coverFetchJob?.cancel()
+                coverFetchJob = scope.launch(Dispatchers.IO) {
+                    val cover = sanitizeHttpArtUrl(
+                        try { LrcLibClient.fetchTrackCoverArt(cleanArtist, cleanTitle) } catch (_: Throwable) { "" }
                     )
+                    if (expectedEpoch == trackEpoch && cover.isNotEmpty()) {
+                        _albumArtUrl.value = cover
+                        SessionStateStorage.scheduleSave(immediate = true)
+                        com.example.ui.theme.AlbumArtThemeManager.onAlbumArtUrlChanged(
+                            albumArtUrl = cover,
+                            title = cleanTitle,
+                            artist = cleanArtist,
+                            onBitmapLoaded = { loadedBmp ->
+                                if (expectedEpoch == trackEpoch) {
+                                    processAlbumArtBitmap(loadedBmp)
+                                }
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -728,7 +727,13 @@ object MediaStateHolder {
     @Volatile
     private var lastFailedFetchTime: Long = 0L
 
-    fun fetchLyricsForCurrentTrack(artist: String, title: String, durationSecs: Long? = null) {
+    fun fetchLyricsForCurrentTrack(
+        artist: String,
+        title: String,
+        durationSecs: Long? = null,
+        force: Boolean = false,
+        onComplete: (() -> Unit)? = null
+    ) {
         val targetTitle = title.trim()
         val targetArtist = LrcLibClient.sanitizeMetadataToken(artist.trim())
         if (targetTitle.isBlank()) {
@@ -738,23 +743,34 @@ object MediaStateHolder {
                 _isLoadingLyrics.value = false
                 currentFetchingSignature = ""
             }
+            if (onComplete != null) {
+                scope.launch(Dispatchers.Main) {
+                    try { onComplete() } catch (_: Throwable) {}
+                }
+            }
             return
         }
 
         val sig = "$targetArtist::$targetTitle"
         val expectedEpoch = trackEpoch
         synchronized(stateLock) {
-            if (lyricsFetchJob?.isActive == true && currentFetchingSignature.equals(sig, ignoreCase = true)) {
-                return
-            }
-            if (lastFailedFetchSignature.equals(sig, ignoreCase = true) &&
-                SystemClock.elapsedRealtime() - lastFailedFetchTime < 15000L
-            ) {
-                return
+            if (!force) {
+                if (lyricsFetchJob?.isActive == true && currentFetchingSignature.equals(sig, ignoreCase = true)) {
+                    return
+                }
+                if (lastFailedFetchSignature.equals(sig, ignoreCase = true) &&
+                    SystemClock.elapsedRealtime() - lastFailedFetchTime < 15000L
+                ) {
+                    return
+                }
             }
 
             lyricsFetchJob?.cancel()
             currentFetchingSignature = sig
+            if (force) {
+                lastFailedFetchSignature = ""
+                _lyrics.value = emptyList()
+            }
             _isLoadingLyrics.value = true
             lyricsFetchJob = scope.launch(Dispatchers.IO) {
                 try {
@@ -780,9 +796,7 @@ object MediaStateHolder {
                         metaResult != null && metaResult.lyrics.isNotEmpty() -> metaResult.lyrics
                         else -> com.example.api.GeminiClient.fetchLyricsFromGemini(targetArtist, targetTitle)
                     }
-                    if (expectedEpoch == trackEpoch &&
-                        (_currentTitle.value.trim().equals(targetTitle, ignoreCase = true) || _currentTitle.value.isBlank())
-                    ) {
+                    if (expectedEpoch == trackEpoch) {
                         if (finalList.isNotEmpty()) {
                             val enriched = finalList.map { com.example.data.SyncedLyricLine.enrichTimedLine(it, _useNativeScript.value) }
                             _lyrics.value = enriched
@@ -822,16 +836,21 @@ object MediaStateHolder {
                             lastFailedFetchTime = SystemClock.elapsedRealtime()
                         }
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (_: Throwable) {
                     if (expectedEpoch == trackEpoch) {
                         lastFailedFetchSignature = sig
                         lastFailedFetchTime = SystemClock.elapsedRealtime()
                     }
                 } finally {
-                    if (expectedEpoch == trackEpoch &&
-                        _currentTitle.value.trim().equals(targetTitle, ignoreCase = true)
-                    ) {
+                    if (expectedEpoch == trackEpoch) {
                         _isLoadingLyrics.value = false
+                    }
+                    if (onComplete != null) {
+                        withContext(Dispatchers.Main) {
+                            try { onComplete() } catch (_: Throwable) {}
+                        }
                     }
                 }
             }
@@ -906,7 +925,6 @@ object MediaStateHolder {
     fun forceRefreshLyrics(onComplete: (() -> Unit)? = null) {
         val title = _currentTitle.value.trim()
         val artist = _currentArtist.value.trim()
-        val targetSig = "$artist::$title"
         val expectedEpoch = trackEpoch
         lastFailedFetchSignature = ""
         currentFetchingSignature = ""
@@ -920,53 +938,34 @@ object MediaStateHolder {
             return
         }
         synchronized(stateLock) {
-            lyricsFetchJob?.cancel()
-            currentFetchingSignature = targetSig
-            _lyrics.value = emptyList()
-            _isLoadingLyrics.value = true
-            lyricsFetchJob = scope.launch(Dispatchers.IO) {
-                try {
-                    val cover = sanitizeHttpArtUrl(
-                        try { LrcLibClient.fetchTrackCoverArt(artist, title) } catch (_: Throwable) { "" }
-                    )
-                    if (expectedEpoch == trackEpoch && cover.isNotEmpty() &&
-                        "${_currentArtist.value.trim()}::${_currentTitle.value.trim()}".equals(targetSig, ignoreCase = true)
-                    ) {
-                        _albumArtUrl.value = cover
-                        com.example.ui.theme.AlbumArtThemeManager.onAlbumArtUrlChanged(
-                            albumArtUrl = cover,
-                            title = title,
-                            artist = artist,
-                            onBitmapLoaded = { loadedBmp ->
-                                if (expectedEpoch == trackEpoch) {
-                                    processAlbumArtBitmap(loadedBmp)
-                                }
+            coverFetchJob?.cancel()
+            coverFetchJob = scope.launch(Dispatchers.IO) {
+                val cover = sanitizeHttpArtUrl(
+                    try { LrcLibClient.fetchTrackCoverArt(artist, title) } catch (_: Throwable) { "" }
+                )
+                if (expectedEpoch == trackEpoch && cover.isNotEmpty()) {
+                    _albumArtUrl.value = cover
+                    SessionStateStorage.scheduleSave(immediate = true)
+                    com.example.ui.theme.AlbumArtThemeManager.onAlbumArtUrlChanged(
+                        albumArtUrl = cover,
+                        title = title,
+                        artist = artist,
+                        onBitmapLoaded = { loadedBmp ->
+                            if (expectedEpoch == trackEpoch) {
+                                processAlbumArtBitmap(loadedBmp)
                             }
-                        )
-                    }
-                    val list = LrcLibClient.fetchLyrics(artist, title, _duration.value / 1000L)
-                    if (expectedEpoch == trackEpoch && list.isNotEmpty() &&
-                        "${_currentArtist.value.trim()}::${_currentTitle.value.trim()}".equals(targetSig, ignoreCase = true)
-                    ) {
-                        _lyrics.value = list.map { com.example.data.SyncedLyricLine.enrichTimedLine(it, _useNativeScript.value) }
-                        SessionStateStorage.scheduleSave(immediate = true)
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.e("MediaStateHolder", "forceRefreshLyrics failed: ${e.message}", e)
-                } finally {
-                    if (expectedEpoch == trackEpoch &&
-                        "${_currentArtist.value.trim()}::${_currentTitle.value.trim()}".equals(targetSig, ignoreCase = true)
-                    ) {
-                        _isLoadingLyrics.value = false
-                    }
-                    if (onComplete != null) {
-                        withContext(Dispatchers.Main) {
-                            try { onComplete() } catch (_: Throwable) {}
                         }
-                    }
+                    )
                 }
             }
         }
+        fetchLyricsForCurrentTrack(
+            artist = artist,
+            title = title,
+            durationSecs = _duration.value / 1000L,
+            force = true,
+            onComplete = onComplete
+        )
     }
 
     private fun startProgressTickerLocked() {
@@ -1017,12 +1016,18 @@ object MediaStateHolder {
 
     fun processAlbumArtBitmap(bitmap: Bitmap) {
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return
-        val trackSignature = "${_currentTitle.value.trim()} ${_currentArtist.value.trim()}".trim()
-        val expectedEpoch = trackEpoch
-        val artKey = "$trackSignature::${bitmap.width}x${bitmap.height}_${bitmap.generationId}"
-        val existingBmp = _albumArtBitmap.value
-        if (artKey == lastProcessedArtKey && existingBmp != null && !existingBmp.isRecycled) {
-            return
+        val trackSignature: String
+        val expectedEpoch: Long
+        val artKey: String
+        val existingBmp: Bitmap?
+        synchronized(stateLock) {
+            trackSignature = "${_currentTitle.value.trim()} ${_currentArtist.value.trim()}".trim()
+            expectedEpoch = trackEpoch
+            artKey = "$trackSignature::${bitmap.width}x${bitmap.height}_${bitmap.generationId}"
+            existingBmp = _albumArtBitmap.value
+            if (artKey == lastProcessedArtKey && existingBmp != null && !existingBmp.isRecycled) {
+                return
+            }
         }
 
         try {
@@ -1055,19 +1060,33 @@ object MediaStateHolder {
             }
             if (safeBitmap == null) return
 
-            if (safeBitmap.isRecycled || expectedEpoch != trackEpoch) {
+            val accepted = synchronized(stateLock) {
+                if (safeBitmap.isRecycled || expectedEpoch != trackEpoch) {
+                    false
+                } else {
+                    lastProcessedArtKey = artKey
+                    _albumArtBitmap.value = safeBitmap
+                    true
+                }
+            }
+            if (!accepted) {
                 if (!safeBitmap.isRecycled && safeBitmap !== existingBmp) {
                     try { safeBitmap.recycle() } catch (_: Throwable) {}
                 }
                 return
             }
-            lastProcessedArtKey = artKey
-            _albumArtBitmap.value = safeBitmap
             com.example.ui.theme.AlbumArtThemeManager.onAlbumArtBitmapChanged(
                 bitmap = safeBitmap,
-                trackSignature = trackSignature
+                trackSignature = trackSignature,
+                onPaletteExtracted = { palette ->
+                    if (expectedEpoch == trackEpoch) {
+                        _extractedColor.value = (palette.vibrantPrimary.toArgb().toLong() and 0xFFFFFFFFL)
+                        _dynamicPrimaryColor.value = palette.vibrantPrimary
+                        _dynamicSecondaryColor.value = palette.lightVibrantSecondary
+                        _auraColors.value = palette.auraMeshColors
+                    }
+                }
             )
-            generateAuraColorsFromBitmap(safeBitmap, expectedEpoch)
         } catch (_: Throwable) {}
     }
 

@@ -43,8 +43,6 @@ fun OffsetSyncController(
     currentProgressMs: Long = 0L,
     compact: Boolean = false
 ) {
-    var isExpanded by remember { mutableStateOf(!compact) }
-
     val statusColor = remember(currentOffsetMs, theme.primaryColor) {
         when {
             currentOffsetMs == 0L -> theme.primaryColor
@@ -247,16 +245,15 @@ fun OffsetSyncController(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Smooth Continuous Slider (-5000ms .. +5000ms)
+            // Smooth Continuous Slider (-15000ms .. +15000ms)
             Column(modifier = Modifier.fillMaxWidth()) {
                 Slider(
-                    value = currentOffsetMs.toFloat().coerceIn(-5000f, 5000f),
+                    value = currentOffsetMs.toFloat().coerceIn(-15000f, 15000f),
                     onValueChange = { fVal ->
                         val snapped = (fVal / 50f).roundToLong() * 50L
                         onOffsetChanged(snapped)
                     },
-                    valueRange = -5000f..5000f,
-                    steps = 199, // 50ms increments between -5000 and +5000
+                    valueRange = -15000f..15000f,
                     colors = SliderDefaults.colors(
                         thumbColor = statusColor,
                         activeTrackColor = statusColor,
@@ -271,9 +268,9 @@ fun OffsetSyncController(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("-5.0s (Earlier)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
+                    Text("-15.0s (Earlier)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
                     Text("0s (Exact)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
-                    Text("+5.0s (Later)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
+                    Text("+15.0s (Later)", fontSize = 10.5.sp, color = Color.LightGray.copy(alpha = 0.7f))
                 }
             }
 

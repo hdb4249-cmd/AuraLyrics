@@ -24,7 +24,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
 data class IdentifiedTrackResult(
@@ -63,11 +62,7 @@ object GeminiClient {
     private const val DEFAULT_FREE_AUDD_TOKEN = "test"
     private const val MAX_INLINE_AUDIO_BYTES = 19 * 1024 * 1024
 
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(9, TimeUnit.SECONDS)
-        .writeTimeout(9, TimeUnit.SECONDS)
-        .build()
+    private val httpClient: OkHttpClient get() = SharedHttpClient.uploadClient
 
     /**
      * Identifies a song from captured microphone WAV audio using the free AudD audio

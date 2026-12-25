@@ -368,12 +368,19 @@ object AesGcmEndpointVault {
         return encodeBase64(buffer.array())
     }
 
+    private val unsealedCache = ConcurrentHashMap<EndpointId, String>()
+
     /**
-     * Decrypts a sealed endpoint payload in-memory using AES-256-GCM.
+     * Decrypts a sealed endpoint payload in-memory using AES-256-GCM and caches the result.
      */
     fun unseal(id: EndpointId): String {
+        unsealedCache[id]?.let { return it }
         val encoded = sealedPayloads[id] ?: return ""
-        return decrypt(encoded)
+        val decrypted = decrypt(encoded)
+        if (decrypted.isNotEmpty()) {
+            unsealedCache.putIfAbsent(id, decrypted)
+        }
+        return decrypted
     }
 
     fun decrypt(base64Payload: String): String {

@@ -138,6 +138,8 @@ object SystemAodSyncManager {
     private val _hasMotionSensorFlow = MutableStateFlow(false)
     val hasMotionSensorFlow: StateFlow<Boolean> = _hasMotionSensorFlow.asStateFlow()
 
+    private val receiverLock = Any()
+    @Volatile
     private var isReceiverRegistered = false
     private val sensorLock = Any()
     private var activeSensorClients = 0
@@ -235,21 +237,23 @@ object SystemAodSyncManager {
         val appCtx = context.applicationContext
         updateSystemStates(appCtx)
 
-        if (!isReceiverRegistered) {
-            val filter = IntentFilter().apply {
-                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
-                addAction(Intent.ACTION_BATTERY_CHANGED)
-                addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_SCREEN_OFF)
-            }
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    appCtx.registerReceiver(systemStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-                } else {
-                    appCtx.registerReceiver(systemStateReceiver, filter)
+        synchronized(receiverLock) {
+            if (!isReceiverRegistered) {
+                val filter = IntentFilter().apply {
+                    addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+                    addAction(Intent.ACTION_BATTERY_CHANGED)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_SCREEN_OFF)
                 }
-                isReceiverRegistered = true
-            } catch (_: Exception) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        appCtx.registerReceiver(systemStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                    } else {
+                        appCtx.registerReceiver(systemStateReceiver, filter)
+                    }
+                    isReceiverRegistered = true
+                } catch (_: Exception) {
+                }
             }
         }
 
@@ -422,8 +426,7 @@ object SystemAodSyncManager {
         }
 
         val aospDoze = readSetting("doze_always_on")
-        val samsungAod = readSetting("aod_mode")
-        val xiaomiAod = readSetting("aod_mode")
+        val oemAodMode = readSetting("aod_mode")
         val oppoAod = readSetting("ambient_display_custom")
         val genericDoze = readSetting("doze_enabled")
         val ambientWake = readSetting("ambient_wake_screen")
@@ -431,8 +434,8 @@ object SystemAodSyncManager {
         val manufacturer = Build.MANUFACTURER.uppercase()
         val model = Build.MODEL
 
-        val isAnyAodKeyEnabled = (aospDoze == 1 || samsungAod == 1 || xiaomiAod == 1 || oppoAod == 1 || genericDoze == 1 || ambientWake == 1)
-        val hasAnyAodKey = (aospDoze != -1 || samsungAod != -1 || xiaomiAod != -1 || oppoAod != -1 || genericDoze != -1 || ambientWake != -1)
+        val isAnyAodKeyEnabled = (aospDoze == 1 || oemAodMode == 1 || oppoAod == 1 || genericDoze == 1 || ambientWake == 1)
+        val hasAnyAodKey = (aospDoze != -1 || oemAodMode != -1 || oppoAod != -1 || genericDoze != -1 || ambientWake != -1)
 
         return when {
             isAnyAodKeyEnabled -> {
@@ -535,8 +538,8 @@ object SystemAodSyncManager {
                 }
             }
             else -> {
-                // "System Sync" - In sync with device AOD brightness
-                val capability = detectDeviceAodCapability(context)
+                // "System Sync" - In sync with cached device AOD capability
+                val capability = _deviceAodCapabilityFlow.value
 
                 // Try to read device AOD-specific brightness keys
                 var aodBrightnessFloat: Float? = null

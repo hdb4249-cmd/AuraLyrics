@@ -763,8 +763,10 @@ fun PulseVisualizerAmbient(
         motes.forEachIndexed { i, (posRatio, radius) ->
             val driftX = sin(t * 0.55f + i * 1.1f) * 14f
             val driftY = cos(t * 0.45f + i * 0.9f) * 8f
-            val px = (w * posRatio.x + driftX).coerceIn(6f, w - 6f)
-            val py = (h * posRatio.y + driftY).coerceIn(6f, h - 6f)
+            val maxX = (w - 6f).coerceAtLeast(6f)
+            val maxY = (h - 6f).coerceAtLeast(6f)
+            val px = (w * posRatio.x + driftX).coerceIn(6f, maxX)
+            val py = (h * posRatio.y + driftY).coerceIn(6f, maxY)
             val twinkle = 0.55f + 0.45f * ((sin(t * 1.6f + i * 1.7f) + 1f) * 0.5f)
             val moteAlpha = (twinkle * maxAlphaScale * 0.90f * energy * (1f + pulse * 0.28f)).coerceIn(0f, 0.88f)
             val moteColor = motionState.colorAt(i)

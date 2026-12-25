@@ -6,16 +6,17 @@ import com.example.data.SyncedLyricLine
 import com.example.data.TimedLine
 import com.example.security.AesGcmEndpointVault
 import com.example.security.AesGcmEndpointVault.EndpointId
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 data class LyricsSearchResult(
@@ -75,15 +76,9 @@ object LrcLibClient {
     @Volatile
     var isCommunityResolversEnabled: Boolean = true
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient get() = SharedHttpClient.standardClient
 
-    private val fastFallbackClient: OkHttpClient = client.newBuilder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .build()
+    private val fastFallbackClient: OkHttpClient get() = SharedHttpClient.fastFallbackClient
 
     /**
      * Resolves synchronized lyrics along with aligned metadata (canonical title, artist, album,
@@ -104,6 +99,8 @@ object LrcLibClient {
                 titleHint = cleanTitle,
                 durationHintSecs = durationSecs
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         }
@@ -112,9 +109,21 @@ object LrcLibClient {
         val queryArtist = alignedMeta?.artist?.ifBlank { cleanArtist } ?: cleanArtist
         val queryDuration = alignedMeta?.durationSecs?.takeIf { it > 0L } ?: durationSecs
 
-        val lines = fetchLyrics(queryArtist, queryTitle, queryDuration).ifEmpty {
+        val lines = fetchLyrics(
+            artist = queryArtist,
+            title = queryTitle,
+            durationSecs = queryDuration,
+            preAlignedMeta = alignedMeta,
+            skipAlignedRetry = true
+        ).ifEmpty {
             if (!queryTitle.equals(cleanTitle, ignoreCase = true) || !queryArtist.equals(cleanArtist, ignoreCase = true)) {
-                fetchLyrics(cleanArtist, cleanTitle, durationSecs)
+                fetchLyrics(
+                    artist = cleanArtist,
+                    title = cleanTitle,
+                    durationSecs = durationSecs,
+                    preAlignedMeta = alignedMeta,
+                    skipAlignedRetry = true
+                )
             } else {
                 emptyList()
             }
@@ -177,7 +186,9 @@ object LrcLibClient {
     suspend fun fetchLyrics(
         artist: String,
         title: String,
-        durationSecs: Long? = null
+        durationSecs: Long? = null,
+        preAlignedMeta: AlignedTrackMetadata? = null,
+        skipAlignedRetry: Boolean = false
     ): List<TimedLine> = withContext(Dispatchers.IO) {
         val cleanArtist = sanitizeMetadataToken(artist)
         val cleanTitle = sanitizeMetadataToken(title)
@@ -200,119 +211,145 @@ object LrcLibClient {
                 queryEncryptedEditorialSummary(cleanArtist, cleanTitle)
             }
 
-            // =========================================================================
-            // TIER 1A: LRCLIB PRIMARY (/api/get) — Fast & Exact (Official Recommended)
-            // =========================================================================
-            val lrclibDirect = fetchLrcLibDirectGet(cleanArtist, cleanTitle, durationSecs)
-            if (lrclibDirect.isNotEmpty()) {
-                Log.d(TAG, "Tier 1A matched via LRCLIB /api/get: $cleanTitle")
-                val supplementary = multiScriptDeferred.await()
-                val editorial = editorialMeaningDeferred.await()
-                val merged = fuseMultiScriptStreams(lrclibDirect, supplementary)
-                return@coroutineScope finalizeEnrichedLines(merged, editorial)
+            suspend fun awaitOptionalMultiScript(): List<TimedLine> {
+                val result = withTimeoutOrNull(1800L) { multiScriptDeferred.await() }
+                if (result == null) multiScriptDeferred.cancel()
+                return result ?: emptyList()
             }
 
-            // =========================================================================
-            // TIER 1B: AMLL TTML DB (Open Community Word/Line Sync Repository)
-            // =========================================================================
-            val amllLines = fetchAmllTtmlCatalog(cleanArtist, cleanTitle)
-            if (amllLines.isNotEmpty()) {
-                Log.d(TAG, "Tier 1B matched via AMLL TTML DB: $cleanTitle")
-                val supplementary = multiScriptDeferred.await()
-                val editorial = editorialMeaningDeferred.await()
-                val merged = fuseMultiScriptStreams(amllLines, supplementary)
-                return@coroutineScope finalizeEnrichedLines(merged, editorial)
+            suspend fun awaitOptionalEditorial(): String {
+                val result = withTimeoutOrNull(1500L) { editorialMeaningDeferred.await() }
+                if (result == null) editorialMeaningDeferred.cancel()
+                return result.orEmpty()
             }
 
-            // =========================================================================
-            // TIER 1C: LRCLIB FALLBACK (/api/search) — Only when /api/get misses
-            // =========================================================================
-            val combinedQuery = "$cleanArtist $cleanTitle".trim()
-            val lrclibSearch = fetchLrcLibFallbackSearch(combinedQuery, durationSecs)
-            if (lrclibSearch.isNotEmpty()) {
-                Log.d(TAG, "Tier 1C matched via LRCLIB /api/search fallback: $combinedQuery")
-                val supplementary = multiScriptDeferred.await()
-                val editorial = editorialMeaningDeferred.await()
-                val merged = fuseMultiScriptStreams(lrclibSearch, supplementary)
-                return@coroutineScope finalizeEnrichedLines(merged, editorial)
+            fun cancelPendingEnrichment() {
+                if (multiScriptDeferred.isActive) multiScriptDeferred.cancel()
+                if (editorialMeaningDeferred.isActive) editorialMeaningDeferred.cancel()
             }
 
-            // =========================================================================
-            // TIER 2: COMMUNITY OPEN SYNC PROVIDERS (SimpMusic, BetterLyrics, Bini, lrc.red)
-            // =========================================================================
-            if (isCommunityResolversEnabled) {
-                val communitySynced = fetchTier2CommunityProviders(cleanArtist, cleanTitle, durationSecs)
-                if (communitySynced.isNotEmpty()) {
-                    Log.d(TAG, "Tier 2 matched via Open Sync Engine community tier: $cleanTitle")
-                    val supplementary = multiScriptDeferred.await()
-                    val editorial = editorialMeaningDeferred.await()
-                    val merged = fuseMultiScriptStreams(communitySynced, supplementary)
+            try {
+                // =========================================================================
+                // TIER 1A: LRCLIB PRIMARY (/api/get) — Fast & Exact (Official Recommended)
+                // =========================================================================
+                val lrclibDirect = fetchLrcLibDirectGet(cleanArtist, cleanTitle, durationSecs)
+                if (lrclibDirect.isNotEmpty()) {
+                    Log.d(TAG, "Tier 1A matched via LRCLIB /api/get: $cleanTitle")
+                    val supplementary = awaitOptionalMultiScript()
+                    val editorial = awaitOptionalEditorial()
+                    val merged = fuseMultiScriptStreams(lrclibDirect, supplementary)
                     return@coroutineScope finalizeEnrichedLines(merged, editorial)
                 }
-            }
 
-            // =========================================================================
-            // TIER 3A: MULTILINGUAL & ASIAN RESOLVER (NetEase Public Endpoints)
-            // =========================================================================
-            if (isPublicAsianEndpointsEnabled) {
-                val multiScriptLines = multiScriptDeferred.await()
-                if (multiScriptLines.isNotEmpty()) {
-                    Log.d(TAG, "Tier 3A matched via NetEase multi-script resolver: $cleanTitle")
-                    val editorial = editorialMeaningDeferred.await()
-                    return@coroutineScope finalizeEnrichedLines(multiScriptLines, editorial)
+                // =========================================================================
+                // TIER 1B: AMLL TTML DB (Open Community Word/Line Sync Repository)
+                // =========================================================================
+                val amllLines = fetchAmllTtmlCatalog(cleanArtist, cleanTitle)
+                if (amllLines.isNotEmpty()) {
+                    Log.d(TAG, "Tier 1B matched via AMLL TTML DB: $cleanTitle")
+                    val supplementary = awaitOptionalMultiScript()
+                    val editorial = awaitOptionalEditorial()
+                    val merged = fuseMultiScriptStreams(amllLines, supplementary)
+                    return@coroutineScope finalizeEnrichedLines(merged, editorial)
                 }
 
                 // =========================================================================
-                // TIER 3B: KUGOU PUBLIC LYRICS ENDPOINT (Public LRC Search & Base64 Decoder)
+                // TIER 1C: LRCLIB FALLBACK (/api/search) — Only when /api/get misses
                 // =========================================================================
-                val kugouLines = fetchKuGouLyrics(cleanArtist, cleanTitle, durationSecs)
-                if (kugouLines.isNotEmpty()) {
-                    Log.d(TAG, "Tier 3B matched via KuGou public lyrics endpoint: $cleanTitle")
-                    val editorial = editorialMeaningDeferred.await()
-                    return@coroutineScope finalizeEnrichedLines(kugouLines, editorial)
+                val combinedQuery = "$cleanArtist $cleanTitle".trim()
+                val lrclibSearch = fetchLrcLibFallbackSearch(combinedQuery, durationSecs)
+                if (lrclibSearch.isNotEmpty()) {
+                    Log.d(TAG, "Tier 1C matched via LRCLIB /api/search fallback: $combinedQuery")
+                    val supplementary = awaitOptionalMultiScript()
+                    val editorial = awaitOptionalEditorial()
+                    val merged = fuseMultiScriptStreams(lrclibSearch, supplementary)
+                    return@coroutineScope finalizeEnrichedLines(merged, editorial)
                 }
-            }
 
-            // =========================================================================
-            // TIER 4: LYRICS.OVH OPEN ARCHIVE (Duration-Proportional Synthesis)
-            // =========================================================================
-            val ovhBackup = fetchLyricsOvhArchive(cleanArtist, cleanTitle, durationSecs)
-            if (ovhBackup.isNotEmpty()) {
-                Log.d(TAG, "Tier 4 matched via Lyrics.ovh open archive: $cleanTitle")
-                val editorial = editorialMeaningDeferred.await()
-                return@coroutineScope finalizeEnrichedLines(ovhBackup, editorial)
-            }
-
-            // =========================================================================
-            // TIER 5: ALIGNED CATALOG RETRY (iTunes + Deezer + MusicBrainz normalization)
-            // =========================================================================
-            val alignedMeta = try {
-                MusicMetadataAligner.resolveAlignedMetadata(
-                    artistHint = cleanArtist,
-                    titleHint = cleanTitle,
-                    durationHintSecs = durationSecs
-                )
-            } catch (_: Throwable) {
-                null
-            }
-            if (alignedMeta != null &&
-                (!alignedMeta.title.equals(cleanTitle, ignoreCase = true) ||
-                    (cleanArtist.isBlank() && alignedMeta.artist.isNotBlank()))
-            ) {
-                val alignedDuration = alignedMeta.durationSecs.takeIf { it > 0L } ?: durationSecs
-                val retryDirect = fetchLrcLibDirectGet(alignedMeta.artist, alignedMeta.title, alignedDuration)
-                if (retryDirect.isNotEmpty()) {
-                    val editorial = editorialMeaningDeferred.await()
-                    return@coroutineScope finalizeEnrichedLines(retryDirect, editorial)
+                // =========================================================================
+                // TIER 2: COMMUNITY OPEN SYNC PROVIDERS (SimpMusic, BetterLyrics, Bini, lrc.red)
+                // =========================================================================
+                if (isCommunityResolversEnabled) {
+                    val communitySynced = fetchTier2CommunityProviders(cleanArtist, cleanTitle, durationSecs)
+                    if (communitySynced.isNotEmpty()) {
+                        Log.d(TAG, "Tier 2 matched via Open Sync Engine community tier: $cleanTitle")
+                        val supplementary = awaitOptionalMultiScript()
+                        val editorial = awaitOptionalEditorial()
+                        val merged = fuseMultiScriptStreams(communitySynced, supplementary)
+                        return@coroutineScope finalizeEnrichedLines(merged, editorial)
+                    }
                 }
-                val retrySearch = fetchLrcLibFallbackSearch("${alignedMeta.artist} ${alignedMeta.title}".trim(), alignedDuration)
-                if (retrySearch.isNotEmpty()) {
-                    val editorial = editorialMeaningDeferred.await()
-                    return@coroutineScope finalizeEnrichedLines(retrySearch, editorial)
-                }
-            }
 
-            emptyList()
+                // =========================================================================
+                // TIER 3A: MULTILINGUAL & ASIAN RESOLVER (NetEase Public Endpoints)
+                // =========================================================================
+                if (isPublicAsianEndpointsEnabled) {
+                    val multiScriptLines = multiScriptDeferred.await()
+                    if (multiScriptLines.isNotEmpty()) {
+                        Log.d(TAG, "Tier 3A matched via NetEase multi-script resolver: $cleanTitle")
+                        val editorial = awaitOptionalEditorial()
+                        return@coroutineScope finalizeEnrichedLines(multiScriptLines, editorial)
+                    }
+
+                    // =========================================================================
+                    // TIER 3B: KUGOU PUBLIC LYRICS ENDPOINT (Public LRC Search & Base64 Decoder)
+                    // =========================================================================
+                    val kugouLines = fetchKuGouLyrics(cleanArtist, cleanTitle, durationSecs)
+                    if (kugouLines.isNotEmpty()) {
+                        Log.d(TAG, "Tier 3B matched via KuGou public lyrics endpoint: $cleanTitle")
+                        val editorial = awaitOptionalEditorial()
+                        return@coroutineScope finalizeEnrichedLines(kugouLines, editorial)
+                    }
+                }
+
+                // =========================================================================
+                // TIER 4: LYRICS.OVH OPEN ARCHIVE (Duration-Proportional Synthesis)
+                // =========================================================================
+                val ovhBackup = fetchLyricsOvhArchive(cleanArtist, cleanTitle, durationSecs)
+                if (ovhBackup.isNotEmpty()) {
+                    Log.d(TAG, "Tier 4 matched via Lyrics.ovh open archive: $cleanTitle")
+                    val editorial = awaitOptionalEditorial()
+                    return@coroutineScope finalizeEnrichedLines(ovhBackup, editorial)
+                }
+
+                // =========================================================================
+                // TIER 5: ALIGNED CATALOG RETRY (iTunes + Deezer + MusicBrainz normalization)
+                // =========================================================================
+                if (!skipAlignedRetry) {
+                    val alignedMeta = preAlignedMeta ?: try {
+                        MusicMetadataAligner.resolveAlignedMetadata(
+                            artistHint = cleanArtist,
+                            titleHint = cleanTitle,
+                            durationHintSecs = durationSecs
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (alignedMeta != null &&
+                        (!alignedMeta.title.equals(cleanTitle, ignoreCase = true) ||
+                            (cleanArtist.isBlank() && alignedMeta.artist.isNotBlank()))
+                    ) {
+                        val alignedDuration = alignedMeta.durationSecs.takeIf { it > 0L } ?: durationSecs
+                        val retryDirect = fetchLrcLibDirectGet(alignedMeta.artist, alignedMeta.title, alignedDuration)
+                        if (retryDirect.isNotEmpty()) {
+                            val editorial = awaitOptionalEditorial()
+                            return@coroutineScope finalizeEnrichedLines(retryDirect, editorial)
+                        }
+                        val retrySearch = fetchLrcLibFallbackSearch("${alignedMeta.artist} ${alignedMeta.title}".trim(), alignedDuration)
+                        if (retrySearch.isNotEmpty()) {
+                            val editorial = awaitOptionalEditorial()
+                            return@coroutineScope finalizeEnrichedLines(retrySearch, editorial)
+                        }
+                    }
+                }
+
+                cancelPendingEnrichment()
+                emptyList()
+            } finally {
+                cancelPendingEnrichment()
+            }
         }
     }
 
@@ -330,6 +367,8 @@ object LrcLibClient {
             if (aligned != null && aligned.albumArtUrl.isNotBlank()) {
                 return@withContext aligned.albumArtUrl
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {}
 
         try {
@@ -771,6 +810,26 @@ object LrcLibClient {
         }
     }
 
+    internal fun buildBetterOrBiniQueryUrl(
+        baseUrl: String,
+        artist: String,
+        title: String,
+        durationSecs: Long?
+    ): String {
+        val separator = if (baseUrl.contains('?')) '&' else '?'
+        return buildString {
+            append(baseUrl)
+            append(separator)
+            append("s=").append(urlEncode(title))
+            if (artist.isNotBlank()) {
+                append("&a=").append(urlEncode(artist))
+            }
+            if (durationSecs != null && durationSecs > 0L) {
+                append("&d=").append(durationSecs)
+            }
+        }
+    }
+
     private fun queryBetterOrBiniEndpoint(
         endpointId: EndpointId,
         artist: String,
@@ -780,18 +839,7 @@ object LrcLibClient {
         val baseUrl = AesGcmEndpointVault.unseal(endpointId)
         if (baseUrl.isBlank() || title.isBlank()) return emptyList()
         return try {
-            val separator = if (baseUrl.endsWith("/")) "" else "?"
-            val queryUrl = buildString {
-                append(baseUrl)
-                if (separator.isNotEmpty()) append(separator) else append("?")
-                append("s=").append(urlEncode(title))
-                if (artist.isNotBlank()) {
-                    append("&a=").append(urlEncode(artist))
-                }
-                if (durationSecs != null && durationSecs > 0L) {
-                    append("&d=").append(durationSecs)
-                }
-            }
+            val queryUrl = buildBetterOrBiniQueryUrl(baseUrl, artist, title, durationSecs)
             val req = Request.Builder()
                 .url(queryUrl)
                 .header("User-Agent", "LyricsSyncOpenClient/2.0")

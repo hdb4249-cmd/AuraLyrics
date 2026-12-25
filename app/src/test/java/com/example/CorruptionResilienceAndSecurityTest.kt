@@ -154,7 +154,7 @@ class CorruptionResilienceAndSecurityTest {
         assertNotNull(sanitized)
         assertEquals("", sanitized!!.albumArtUrl)
         assertEquals(200_000L, sanitized.progressMs)
-        assertEquals(10_000L, sanitized.lyricsOffsetMs)
+        assertEquals(15_000L, sanitized.lyricsOffsetMs)
         assertEquals(0, sanitized.demoIndex)
     }
 
